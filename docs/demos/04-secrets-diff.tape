@@ -22,11 +22,11 @@ Sleep 500ms
 Enter
 Sleep 800ms
 Type "y"
-Sleep 1.1s
+Sleep 1.0s
 Type "x"
-Sleep 1.4s
+Sleep 1.3s
 Type "x"
-Sleep 800ms
+Sleep 700ms
 Escape
 Sleep 500ms
 
@@ -35,12 +35,16 @@ Type "deploy"
 Sleep 500ms
 Enter
 Sleep 800ms
-Type "B"
-Sleep 800ms
-Type "+"
+Type "f"
+Sleep 1.0s
+Enter
 Sleep 900ms
+Type "B"
+Sleep 700ms
+Type "+"
+Sleep 800ms
 Type "D"
-Sleep 1.8s
+Sleep 1.6s
 
 Hide
 Type "q"

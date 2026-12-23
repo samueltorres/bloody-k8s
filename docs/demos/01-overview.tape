@@ -16,38 +16,36 @@ Sleep 1.2s
 Show
 
 Sleep 1.2s
-Type "j"
-Sleep 400ms
-Type "j"
-Sleep 400ms
-Type "j"
+Ctrl+Z
+Sleep 1.2s
+Ctrl+Z
 Sleep 700ms
 
 Type "/"
-Type "crash"
+Type "restarts>0"
 Sleep 1.2s
 Escape
 Sleep 600ms
 
 Type ":"
-Sleep 400ms
+Sleep 350ms
 Type "deploy"
-Sleep 700ms
+Sleep 650ms
 Enter
-Sleep 1.2s
+Sleep 1.0s
 
 Type "T"
 Sleep 700ms
 Type "j"
-Sleep 450ms
+Sleep 400ms
 Type "j"
-Sleep 450ms
+Sleep 400ms
 Tab
-Sleep 900ms
+Sleep 850ms
 Tab
-Sleep 700ms
+Sleep 650ms
 Enter
-Sleep 1.2s
+Sleep 1.1s
 
 Hide
 Type "q"
