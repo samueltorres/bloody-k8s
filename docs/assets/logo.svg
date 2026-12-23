@@ -1,134 +1,36 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="bloody-k8s logo">
   <defs>
-    <!-- Badge background gradient -->
-    <radialGradient id="bgGrad" cx="50%" cy="35%" r="70%">
-      <stop offset="0%" stop-color="#1E2436"/>
-      <stop offset="100%" stop-color="#0D1117"/>
-    </radialGradient>
-
-    <!-- Subtle dual-tone border gradient -->
-    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#FB7185" stop-opacity="0.55"/>
-      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.45"/>
-      <stop offset="100%" stop-color="#E11D48" stop-opacity="0.55"/>
+    <linearGradient id="drop" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fb7185"/>
+      <stop offset="100%" stop-color="#e11d48"/>
     </linearGradient>
-
-    <!-- Soft glow behind mascot -->
-    <radialGradient id="glowGrad" cx="50%" cy="55%" r="48%">
-      <stop offset="0%" stop-color="#E11D48" stop-opacity="0.30"/>
-      <stop offset="60%" stop-color="#326CE5" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#0D1117" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Kubernetes helm wheel gradient -->
-    <linearGradient id="k8sGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#7DD3FC"/>
-      <stop offset="50%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#2563EB"/>
-    </linearGradient>
-
-    <!-- Glossy ruby blood-drop gradient -->
-    <radialGradient id="dropGrad" cx="38%" cy="30%" r="72%">
-      <stop offset="0%" stop-color="#FDA4AF"/>
-      <stop offset="22%" stop-color="#F43F5E"/>
-      <stop offset="68%" stop-color="#E11D48"/>
-      <stop offset="100%" stop-color="#881337"/>
-    </radialGradient>
-
-    <!-- Inner glossy highlight -->
-    <linearGradient id="shineGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.55"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
-    </linearGradient>
-
-    <!-- Soft drop shadow -->
-    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="130%">
-      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#000000" flood-opacity="0.45"/>
-    </filter>
   </defs>
 
   <!-- Rounded dark badge -->
-  <rect x="10" y="10" width="236" height="236" rx="54" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="3"/>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#0f1115" stroke="#27272a" stroke-width="4"/>
 
-  <!-- Ambient glow -->
-  <circle cx="128" cy="136" r="100" fill="url(#glowGrad)"/>
+  <!-- Blood drop -->
+  <path
+    d="M 128 38
+       C 128 38, 198 112, 198 152
+       C 198 190, 167 218, 128 218
+       C 89 218, 58 190, 58 152
+       C 58 112, 128 38, 128 38 Z"
+    fill="url(#drop)"
+  />
 
-  <!-- 7-spoke Kubernetes helm wheel behind mascot -->
-  <g transform="translate(128, 134)" stroke="url(#k8sGrad)" stroke-linecap="round" fill="none" opacity="0.92">
-    <!-- Outer wheel ring -->
-    <circle cx="0" cy="0" r="73" stroke-width="11"/>
-    <!-- 7 spokes with rounded ship-wheel handles -->
-    <g stroke-width="10">
-      <line x1="0" y1="-52" x2="0" y2="-89" transform="rotate(0)"/>
-      <line x1="0" y1="-52" x2="0" y2="-89" transform="rotate(51.43)"/>
-      <line x1="0" y1="-52" x2="0" y2="-89" transform="rotate(102.86)"/>
-      <line x1="0" y1="-52" x2="0" y2="-89" transform="rotate(154.29)"/>
-      <line x1="0" y1="-52" x2="0" y2="-89" transform="rotate(205.71)"/>
-      <line x1="0" y1="-52" x2="0" y2="-89" transform="rotate(257.14)"/>
-      <line x1="0" y1="-52" x2="0" y2="-89" transform="rotate(308.57)"/>
+  <!-- White 7-spoke wheel inside the drop -->
+  <g transform="translate(128, 152)" stroke="#ffffff" stroke-linecap="round" fill="none">
+    <circle cx="0" cy="0" r="28" stroke-width="7"/>
+    <g stroke-width="6.5">
+      <line x1="0" y1="-10" x2="0" y2="-40" transform="rotate(0)"/>
+      <line x1="0" y1="-10" x2="0" y2="-40" transform="rotate(51.43)"/>
+      <line x1="0" y1="-10" x2="0" y2="-40" transform="rotate(102.86)"/>
+      <line x1="0" y1="-10" x2="0" y2="-40" transform="rotate(154.29)"/>
+      <line x1="0" y1="-10" x2="0" y2="-40" transform="rotate(205.71)"/>
+      <line x1="0" y1="-10" x2="0" y2="-40" transform="rotate(257.14)"/>
+      <line x1="0" y1="-10" x2="0" y2="-40" transform="rotate(308.57)"/>
     </g>
-    <!-- Cute knob tips on handles -->
-    <g fill="#BAE6FD" stroke="none">
-      <circle cx="0" cy="-90" r="4.5" transform="rotate(0)"/>
-      <circle cx="0" cy="-90" r="4.5" transform="rotate(51.43)"/>
-      <circle cx="0" cy="-90" r="4.5" transform="rotate(102.86)"/>
-      <circle cx="0" cy="-90" r="4.5" transform="rotate(154.29)"/>
-      <circle cx="0" cy="-90" r="4.5" transform="rotate(205.71)"/>
-      <circle cx="0" cy="-90" r="4.5" transform="rotate(257.14)"/>
-      <circle cx="0" cy="-90" r="4.5" transform="rotate(308.57)"/>
-    </g>
-  </g>
-
-  <!-- Plump cute blood-drop mascot body -->
-  <g filter="url(#softShadow)">
-    <path
-      d="M 128 50
-         C 128 50, 184 114, 184 152
-         C 184 184, 159 206, 128 206
-         C 97 206, 72 184, 72 152
-         C 72 114, 128 50, 128 50 Z"
-      fill="url(#dropGrad)"
-      stroke="#FFE4E6"
-      stroke-opacity="0.35"
-      stroke-width="2.5"
-    />
-
-    <!-- Glossy highlight on upper-left cheek -->
-    <path
-      d="M 114 82
-         C 98 102, 87 124, 86 144
-         C 85.5 151, 93 153, 96 146
-         C 99 130, 108 109, 120 91
-         C 123 86, 118 78, 114 82 Z"
-      fill="url(#shineGrad)"
-    />
-    <circle cx="94" cy="161" r="4.5" fill="#FFFFFF" fill-opacity="0.32"/>
-  </g>
-
-  <!-- Cute kawaii face -->
-  <g>
-    <!-- Rosy cheeks -->
-    <ellipse cx="95" cy="158" rx="9.5" ry="5.5" fill="#FDA4AF" opacity="0.65"/>
-    <ellipse cx="161" cy="158" rx="9.5" ry="5.5" fill="#FDA4AF" opacity="0.65"/>
-
-    <!-- Left eye -->
-    <ellipse cx="109" cy="146" rx="8" ry="9.5" fill="#1F1221"/>
-    <circle cx="106.5" cy="142.5" r="3.2" fill="#FFFFFF"/>
-    <circle cx="112" cy="149.5" r="1.5" fill="#FFFFFF" opacity="0.9"/>
-
-    <!-- Right eye -->
-    <ellipse cx="147" cy="146" rx="8" ry="9.5" fill="#1F1221"/>
-    <circle cx="144.5" cy="142.5" r="3.2" fill="#FFFFFF"/>
-    <circle cx="150" cy="149.5" r="1.5" fill="#FFFFFF" opacity="0.9"/>
-
-    <!-- Cheerful little smile -->
-    <path d="M 120 156 Q 128 165 136 156" fill="none" stroke="#1F1221" stroke-width="3.6" stroke-linecap="round"/>
-  </g>
-
-  <!-- Tiny sparkle accents -->
-  <g fill="#FDE68A" opacity="0.9">
-    <path d="M 48 56 L 51 64 L 59 67 L 51 70 L 48 78 L 45 70 L 37 67 L 45 64 Z"/>
-    <circle cx="206" cy="60" r="3.5" fill="#7DD3FC"/>
-    <circle cx="215" cy="73" r="2" fill="#FDA4AF"/>
+    <circle cx="0" cy="0" r="10" fill="#ffffff" stroke="none"/>
   </g>
 </svg>

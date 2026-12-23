@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-accent="blood">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>bloody-k8s — Fast, native Kubernetes TUI written in Blood</title>
+  <meta name="description" content="A fast, native Kubernetes terminal UI written in Blood. Instant startup, cluster-wide triage, incident diagnostics, dependency graphs, and safe GitOps control." />
+  <link rel="icon" type="image/svg+xml" href="../docs/assets/logo.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top">
+        <img src="../docs/assets/logo.svg" alt="bloody-k8s logo" width="28" height="28" />
+        <span class="brand-name">bloody-k8s</span>
+        <span class="brand-ver">v0.2.0</span>
+      </a>
+
+      <nav class="nav" aria-label="Primary">
+        <a href="#tour">Tour</a>
+        <a href="#highlights">Highlights</a>
+        <a href="#keys">Keys</a>
+        <a href="#themes">Themes</a>
+        <a href="https://github.com/samueltorres/bloody-k8s/blob/main/docs/reference.md">Docs</a>
+        <a href="https://github.com/samueltorres/bloody-k8s">GitHub</a>
+      </nav>
+
+      <div class="topbar-actions">
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle light/dark mode" title="Toggle light/dark mode">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-inner">
+        <a class="pill" href="https://github.com/anomalyco/blood" target="_blank" rel="noreferrer">
+          <span class="pill-dot"></span>
+          <span>Native binary &middot; Zero GC &middot; Written in Blood</span>
+        </a>
+
+        <h1>Kubernetes in your terminal,<br /><span class="accent-text">without the lag.</span></h1>
+
+        <p class="hero-copy">
+          <code>bloody-k8s</code> is a fast, lightweight terminal UI for exploring and operating Kubernetes clusters.
+          Go from &ldquo;something is broken&rdquo; to root cause in a couple of keystrokes.
+        </p>
+
+        <div class="install-box" id="install">
+          <div class="install-tabs" role="tablist" aria-label="Install method">
+            <button class="install-tab active" role="tab" aria-selected="true" data-cmd="brew install samueltorres/tap/bloody-k8s">Homebrew</button>
+            <button class="install-tab" role="tab" aria-selected="false" data-cmd="curl -fsSL https://raw.githubusercontent.com/samueltorres/bloody-k8s/main/install.sh | sh">curl</button>
+            <button class="install-tab" role="tab" aria-selected="false" data-cmd="bloody-k8s --demo">Try demo</button>
+          </div>
+          <div class="install-cmd">
+            <span class="prompt">$</span>
+            <code id="install-code">brew install samueltorres/tap/bloody-k8s</code>
+            <button id="copy-btn" class="copy-btn" type="button" aria-label="Copy command">Copy</button>
+          </div>
+        </div>
+
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="#tour">Watch the tour</a>
+          <a class="btn btn-ghost" href="https://github.com/samueltorres/bloody-k8s">View on GitHub</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Tour (inspired by sofka.rs/#play) -->
+    <section class="section" id="tour">
+      <div class="container">
+        <div class="section-head">
+          <h2>Interactive Tour</h2>
+          <p>Recorded directly against <code>bloody-k8s --demo</code>. No cluster required to try it yourself.</p>
+        </div>
+
+        <div class="tour-tabs" role="tablist" aria-label="Demo scenes">
+          <button class="tour-tab active" role="tab" aria-selected="true" data-scene="overview">
+            <span class="tour-idx">01</span> Overview
+          </button>
+          <button class="tour-tab" role="tab" aria-selected="false" data-scene="triage">
+            <span class="tour-idx">02</span> Triage &amp; Diagnostics
+          </button>
+          <button class="tour-tab" role="tab" aria-selected="false" data-scene="relations">
+            <span class="tour-idx">03</span> Relations &amp; Logs
+          </button>
+          <button class="tour-tab" role="tab" aria-selected="false" data-scene="secrets">
+            <span class="tour-idx">04</span> Secrets &amp; Diff
+          </button>
+        </div>
+
+        <div class="terminal-frame">
+          <div class="terminal-bar">
+            <div class="terminal-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+            <div class="terminal-title" id="tour-title">bloody-k8s --demo</div>
+            <div class="terminal-hint">use &larr; / &rarr; to switch</div>
+          </div>
+          <div class="terminal-body">
+            <img id="tour-img" src="../docs/demos/overview.gif" alt="bloody-k8s overview demo" />
+          </div>
+          <div class="terminal-caption" id="tour-caption">
+            Browse pods across namespaces, filter live, jump anywhere with the fuzzy command palette, and switch themes on the fly.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Highlights -->
+    <section class="section" id="highlights">
+      <div class="container">
+        <div class="section-head">
+          <h2>Built for fast cluster work</h2>
+          <p>Focused on the workflows you actually hit every day.</p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <div class="card-kicker">01 &middot; Performance</div>
+            <h3>Instant, zero-GC startup</h3>
+            <p>Compiles to a single native binary via Blood and LLVM. Local caching makes cold starts and namespace switches feel immediate.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-kicker">02 &middot; Debugging</div>
+            <h3>Triage &amp; root-cause views</h3>
+            <p>Press <kbd>!</kbd> to rank failing workloads across namespaces, then <kbd>X</kbd> for deterministic incident diagnostics without leaving the table.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-kicker">03 &middot; Topology</div>
+            <h3>Dependency graphs</h3>
+            <p>Press <kbd>R</kbd> to trace live relations end-to-end across Ingresses, Services, Deployments, Pods, Nodes, and GitOps sources.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-kicker">04 &middot; Operations</div>
+            <h3>Multi-pod logs &amp; ops</h3>
+            <p>Stream merged logs across workload pods with JSON pretty-printing, port-forward, open shells, edit YAML, scale, and roll out restarts.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-kicker">05 &middot; GitOps</div>
+            <h3>Flux, Argo &amp; Helm ready</h3>
+            <p>Reconcile, suspend, and resume Flux CD and Argo CD resources natively, and inspect Helm v3 releases without extra CLIs.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-kicker">06 &middot; Safety</div>
+            <h3>Safe by default</h3>
+            <p>Read-only mode blocks every mutation. Secrets stay masked and decode only in memory — never written to the disk cache.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Essential Keys -->
+    <section class="section" id="keys">
+      <div class="container split">
+        <div class="split-intro">
+          <h2>Muscle memory from day one</h2>
+          <p>Familiar Vim-style navigation, a fuzzy command palette, and searchable in-app help whenever you press <kbd>?</kbd>.</p>
+          <a class="text-link" href="https://github.com/samueltorres/bloody-k8s/blob/main/docs/reference.md#keybindings">Read the full keybinding reference &rarr;</a>
+        </div>
+
+        <div class="key-table">
+          <div class="key-row"><kbd>j</kbd> <kbd>k</kbd><span>Move selection down / up</span></div>
+          <div class="key-row"><kbd>:</kbd><span>Command palette (any resource, CRD, or action)</span></div>
+          <div class="key-row"><kbd>/</kbd><span>Filter (<code>!neg</code>, <code>/regex/</code>, <code>restarts&gt;3</code>, <code>ns=prod</code>)</span></div>
+          <div class="key-row"><kbd>Enter</kbd> <kbd>y</kbd><span>View YAML (or drill into a CRD)</span></div>
+          <div class="key-row"><kbd>d</kbd><span>Describe resource</span></div>
+          <div class="key-row"><kbd>l</kbd><span>Pod or multi-pod workload logs</span></div>
+          <div class="key-row"><kbd>!</kbd> <kbd>X</kbd><span>Cluster triage / Incident diagnostics</span></div>
+          <div class="key-row"><kbd>R</kbd><span>Resource relations graph</span></div>
+          <div class="key-row"><kbd>n</kbd> <kbd>c</kbd><span>Switch namespace / context</span></div>
+          <div class="key-row"><kbd>T</kbd><span>Theme &amp; appearance picker</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Themes -->
+    <section class="section" id="themes">
+      <div class="container">
+        <div class="section-head">
+          <h2>14 theme families. Dark &amp; light.</h2>
+          <p>Every theme ships with hand-tuned dark and light palettes and follows your OS or terminal background automatically. Click a swatch to preview its accent.</p>
+        </div>
+
+        <div class="swatch-grid" id="swatch-grid">
+          <button class="swatch active" type="button" data-accent="blood" style="--dot:#f43f5e">charm</button>
+          <button class="swatch" type="button" data-accent="catppuccin" style="--dot:#cba6f7">catppuccin</button>
+          <button class="swatch" type="button" data-accent="tokyo" style="--dot:#7aa2f7">tokyo-night</button>
+          <button class="swatch" type="button" data-accent="rose" style="--dot:#ebbcba">rose-pine</button>
+          <button class="swatch" type="button" data-accent="kanagawa" style="--dot:#7e9cd8">kanagawa</button>
+          <button class="swatch" type="button" data-accent="dracula" style="--dot:#bd93f9">dracula</button>
+          <button class="swatch" type="button" data-accent="nord" style="--dot:#88c0d0">nord</button>
+          <button class="swatch" type="button" data-accent="gruvbox" style="--dot:#fe8019">gruvbox</button>
+          <button class="swatch" type="button" data-accent="everforest" style="--dot:#a7c080">everforest</button>
+          <button class="swatch" type="button" data-accent="onedark" style="--dot:#61afef">one-dark</button>
+          <button class="swatch" type="button" data-accent="monokai" style="--dot:#ffd866">monokai-pro</button>
+          <button class="swatch" type="button" data-accent="ayu" style="--dot:#ffb454">ayu</button>
+          <button class="swatch" type="button" data-accent="solarized" style="--dot:#2aa198">solarized</button>
+          <button class="swatch" type="button" data-accent="vesper" style="--dot:#ffc799">vesper</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom CTA -->
+    <section class="section cta-section">
+      <div class="container cta-inner">
+        <h2>Try it on the built-in demo cluster</h2>
+        <p>Zero setup. No kubeconfig touched.</p>
+        <div class="code-line">
+          <span class="prompt">$</span>
+          <code>brew install samueltorres/tap/bloody-k8s &amp;&amp; bloody-k8s --demo</code>
+        </div>
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="https://github.com/samueltorres/bloody-k8s/releases">Download release</a>
+          <a class="btn btn-ghost" href="https://github.com/samueltorres/bloody-k8s/blob/main/docs/reference.md">Reference docs</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-left">
+        <img src="../docs/assets/logo.svg" alt="" width="20" height="20" />
+        <span>bloody-k8s &middot; MIT License</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/samueltorres/bloody-k8s">GitHub</a>
+        <a href="https://github.com/samueltorres/bloody-k8s/releases">Releases</a>
+        <a href="https://github.com/samueltorres/bloody-k8s/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/samueltorres/bloody-k8s/blob/main/docs/reference.md">Reference</a>
+        <a href="https://blood-lang.org">Blood</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
