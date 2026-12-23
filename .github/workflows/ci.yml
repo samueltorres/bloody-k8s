@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15]
+        os: [ubuntu-24.04, macos-15]
 
     steps:
       - name: Checkout
@@ -30,8 +30,10 @@ jobs:
           sh /tmp/blood-install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Verify Blood version
-        run: blood --version
+      - name: Fetch dependencies
+        run: |
+          blood --version
+          blood pkg fetch
 
       - name: Check
         run: blood check

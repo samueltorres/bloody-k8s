@@ -25,10 +25,10 @@ jobs:
           - os: macos-15
             target: darwin-arm64
             blood_cpu: ""
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             target: linux-x86_64
             blood_cpu: ""
-          - os: ubuntu-22.04-arm
+          - os: ubuntu-24.04-arm
             target: linux-arm64
             blood_cpu: generic
 
@@ -48,11 +48,12 @@ jobs:
           sh /tmp/blood-install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Check & Test
+      - name: Fetch, Check & Test
         env:
           BLOOD_CPU: ${{ matrix.blood_cpu }}
         run: |
           blood --version
+          blood pkg fetch
           blood check
           blood test
 
@@ -81,7 +82,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -112,4 +113,67 @@ jobs:
             gh release create "$TAG" dist/bloody-k8s-*.tar.gz dist/SHA256SUMS.txt \
               --title "bloody-k8s ${TAG}" \
               --generate-notes
+          fi
+
+      - name: Update Homebrew formula (samueltorres/homebrew-tap)
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          VER="${TAG#v}"
+          SHA_DARWIN_ARM64="$(awk '/darwin-arm64\.tar\.gz$/ {print $1}' dist/SHA256SUMS.txt)"
+          SHA_LINUX_X64="$(awk '/linux-x86_64\.tar\.gz$/ {print $1}' dist/SHA256SUMS.txt)"
+          SHA_LINUX_ARM64="$(awk '/linux-arm64\.tar\.gz$/ {print $1}' dist/SHA256SUMS.txt)"
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/samueltorres/homebrew-tap.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula
+          cat <<EOF | sed 's/^          //' > /tmp/homebrew-tap/Formula/bloody-k8s.rb
+          class BloodyK8s < Formula
+            desc "Fast, native Kubernetes TUI written in Blood with incident diagnostics, triage, and GitOps control"
+            homepage "https://github.com/samueltorres/bloody-k8s"
+            version "${VER}"
+            license "MIT"
+
+            uses_from_macos "curl"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/samueltorres/bloody-k8s/releases/download/${TAG}/bloody-k8s-${TAG}-darwin-arm64.tar.gz"
+                sha256 "${SHA_DARWIN_ARM64}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/samueltorres/bloody-k8s/releases/download/${TAG}/bloody-k8s-${TAG}-linux-x86_64.tar.gz"
+                sha256 "${SHA_LINUX_X64}"
+              end
+              on_arm do
+                url "https://github.com/samueltorres/bloody-k8s/releases/download/${TAG}/bloody-k8s-${TAG}-linux-arm64.tar.gz"
+                sha256 "${SHA_LINUX_ARM64}"
+              end
+            end
+
+            def install
+              bin.install "bloody-k8s"
+              prefix.install "README.md", "LICENSE"
+            end
+
+            test do
+              assert_match "bloody-k8s", shell_output("#{bin}/bloody-k8s --help")
+            end
+          end
+          EOF
+
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/bloody-k8s.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "bloody-k8s ${TAG}"
+            git push origin HEAD
           fi
