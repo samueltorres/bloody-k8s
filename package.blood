@@ -2,18 +2,39 @@ Package {
     name: "bloody_k8s"
     version: "0.1.0"
     entry: "bloody_k8s.main"
+    ffi: Ffi {
+        symbols: [
+            "bk8s_pool_new",
+            "bk8s_pool_retain",
+            "bk8s_pool_release",
+            "bk8s_pool_free",
+            "bk8s_pool_request",
+            "bk8s_pool_multi_get",
+            "bk8s_buf_copy",
+            "bk8s_buf_free",
+        ]
+        common: Link {
+            c_sources: ["c/k8s_curl.c"]
+            libs: ["curl"]
+        }
+    }
     deps: [
         Dep {
             name: "kube"
             source: .Git { url: "https://github.com/samueltorres/kube-blood.git", tag: "v0.1.1" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
         }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
     ]
     grants: [
-        Grant { via: ["kube", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["kube", "http.tls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["kube", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["kube", "tls"], caps: [.Fs] }
-        Grant { via: ["kube", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

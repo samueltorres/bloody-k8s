@@ -1,0 +1,929 @@
+namespace bloody_k8s
+
+/// Diagnostic finding severity.
+@derive(std.Eq, std.Show, Copy)
+pub enum Severity {
+    Critical,
+    Warning,
+    Info,
+}
+
+/// Overall deterministic health classification for an inspected resource.
+@derive(std.Eq, std.Show, Copy)
+pub enum Health {
+    Healthy,
+    Progressing,
+    Degraded,
+    Failing,
+}
+
+pub fn Health.label(h: Health) -> str {
+    match h {
+        Health.Healthy => "HEALTHY",
+        Health.Progressing => "PROGRESSING",
+        Health.Degraded => "DEGRADED",
+        Health.Failing => "FAILING",
+    }
+}
+
+pub fn Health.tone(h: Health) -> CellTone {
+    match h {
+        Health.Healthy => CellTone.Ok,
+        Health.Progressing => CellTone.Accent,
+        Health.Degraded => CellTone.Warn,
+        Health.Failing => CellTone.Danger,
+    }
+}
+
+pub fn Severity.label(s: Severity) -> str {
+    match s {
+        Severity.Critical => "CRIT",
+        Severity.Warning => "WARN",
+        Severity.Info => "INFO",
+    }
+}
+
+pub fn Severity.tone(s: Severity) -> CellTone {
+    match s {
+        Severity.Critical => CellTone.Danger,
+        Severity.Warning => CellTone.Warn,
+        Severity.Info => CellTone.Accent,
+    }
+}
+
+/// One evidence-backed diagnostic finding produced by deterministic cluster analysis.
+@derive(std.Eq, std.Show)
+pub struct DiagnosticFinding {
+    pub severity: Severity,
+    pub title: str,
+    pub evidence: str,
+    pub hint: str,
+}
+
+/// Complete deterministic incident report for `X` (Incident Diagnostics).
+@derive(std.Eq, std.Show)
+pub struct IncidentReport {
+    pub target_kind: str,
+    pub target_namespace: str,
+    pub target_name: str,
+    pub health: Health,
+    pub headline: str,
+    pub findings: Vec<DiagnosticFinding>,
+    pub warning_events: Vec<str>,
+}
+
+/// Filters cluster `Event` objects that reference `(kind, namespace, name)`.
+/// Namespace matching is strict: `ins == ns` (empty only matches empty).
+pub fn filter_related_events(
+    events: Vec<kube.DynamicObject>,
+    kind: str,
+    ns: str,
+    name: str,
+) -> Vec<kube.DynamicObject> {
+    let out: Vec<kube.DynamicObject> = []
+    let want_kind = ascii_lower(kind)
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if parse_obj_field(ev, "involvedObject") is .Some(inv) {
+            let iname = json_str(inv, "name") ?? ""
+            let ikind = json_str(inv, "kind") ?? ""
+            let ins = json_str(inv, "namespace") ?? (ev.metadata.r#namespace.clone() ?? "")
+            let ns_ok = ins == ns
+            let kind_ok = ikind.is_empty() || ascii_lower(ikind) == want_kind
+            if iname == name && ns_ok && kind_ok {
+                out.push(ev.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Pre-indexes cluster `Event` objects by `"<lower(kind)>|<namespace>|<name>"` so callers
+/// scanning many objects avoid `O(N * E)` JSON parsing.
+pub fn index_events_by_target(events: Vec<kube.DynamicObject>) -> Map<str, Vec<kube.DynamicObject>> {
+    let idx: Map<str, Vec<kube.DynamicObject>> = Map.new()
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if parse_obj_field(ev, "involvedObject") is .Some(inv) {
+            let iname = json_str(inv, "name") ?? ""
+            if iname.is_empty() {
+                continue
+            }
+            let ikind = ascii_lower(json_str(inv, "kind") ?? "")
+            let ins = json_str(inv, "namespace") ?? (ev.metadata.r#namespace.clone() ?? "")
+            let key = "$ikind|$ins|$iname"
+            if idx.get_cloned(key) is .Some(existing) {
+                existing.push(ev.clone())
+                idx.insert(key, existing)
+            } else {
+                idx.insert(key, [ev.clone()])
+            }
+        }
+    }
+    idx
+}
+
+/// Looks up related events for `(kind, ns, name)` from an index built by `index_events_by_target`.
+pub fn lookup_indexed_events(
+    event_index: Map<str, Vec<kube.DynamicObject>>,
+    kind: str,
+    ns: str,
+    name: str,
+) -> Vec<kube.DynamicObject> {
+    let out: Vec<kube.DynamicObject> = []
+    let k_exact = "${ascii_lower(kind)}|$ns|$name"
+    if event_index.get_cloned(k_exact) is .Some(evs) {
+        for i in 0u64..evs.len() {
+            out.push(evs[i].clone())
+        }
+    }
+    if !kind.is_empty() {
+        let k_wild = "|$ns|$name"
+        if event_index.get_cloned(k_wild) is .Some(evs) {
+            for i in 0u64..evs.len() {
+                out.push(evs[i].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn elevate_health(cur: Health, next: Health) -> Health {
+    let rank_cur: u8 = match cur {
+        Health.Healthy => 0u8,
+        Health.Progressing => 1u8,
+        Health.Degraded => 2u8,
+        Health.Failing => 3u8,
+    }
+    let rank_next: u8 = match next {
+        Health.Healthy => 0u8,
+        Health.Progressing => 1u8,
+        Health.Degraded => 2u8,
+        Health.Failing => 3u8,
+    }
+    if rank_next > rank_cur { next } else { cur }
+}
+
+priv fn hint_for_waiting_reason(reason: str) -> str {
+    if reason == "CrashLoopBackOff" {
+        "Inspect container logs ('l') and last termination exit code; check config, secrets, or memory limits."
+    } else if reason == "ImagePullBackOff" || reason == "ErrImagePull" {
+        "Verify image name/tag exists in the registry and imagePullSecrets are configured."
+    } else if reason == "CreateContainerConfigError" {
+        "Check referenced ConfigMaps and Secrets exist in this namespace."
+    } else if reason == "ContainerCreating" {
+        "Waiting for image pull, volume mount, or CNI sandbox creation."
+    } else {
+        "Check pod events and container logs for startup failure details."
+    }
+}
+
+priv fn diagnose_container_statuses(
+    st: std.json.Value,
+    field: str,
+    name_prefix: str,
+    mut findings: Vec<DiagnosticFinding>,
+    initial_health: Health,
+) -> Health {
+    let health = initial_health
+    if st.get_view(field) is .Some(css) {
+        for i in 0u64..css.len() {
+            if css.at_view(i) is .Some(cs_v) {
+                let cs = cs_v.clone()
+                let raw_name = json_str(cs, "name") ?? "container-$i"
+                let cname = "$name_prefix$raw_name"
+                let restarts = json_i64(cs, "restartCount") ?? 0
+                let is_ready = json_bool(cs, "ready") ?? false
+                let is_running = false
+                if restarts >= 3 {
+                    health = elevate_health(health, Health.Degraded)
+                    findings.push(DiagnosticFinding {
+                        severity: Severity.Warning,
+                        title: "Elevated restart count on '$cname'",
+                        evidence: "restartCount = $restarts",
+                        hint: "Check previous logs and livenessProbe / memory limits.",
+                    })
+                }
+                if cs.get_view("state") is .Some(state) {
+                    if state.get_view("running").is_some() {
+                        is_running = true
+                    }
+                    if state.get_view("waiting") is .Some(w_v) {
+                        let w = w_v.clone()
+                        let reason = json_str(w, "reason") ?? "Waiting"
+                        let msg = json_str(w, "message") ?? ""
+                        let is_crit = reason == "CrashLoopBackOff"
+                            || reason == "ImagePullBackOff"
+                            || reason == "ErrImagePull"
+                            || reason == "CreateContainerConfigError"
+                        if is_crit {
+                            health = elevate_health(health, Health.Failing)
+                        } else {
+                            health = elevate_health(health, Health.Progressing)
+                        }
+                        findings.push(DiagnosticFinding {
+                            severity: if is_crit { Severity.Critical } else { Severity.Warning },
+                            title: "Container '$cname' waiting: $reason",
+                            evidence: if msg.is_empty() { "state.waiting.reason = $reason" } else { msg },
+                            hint: hint_for_waiting_reason(reason),
+                        })
+                    }
+                    if state.get_view("terminated") is .Some(t_v) {
+                        let t = t_v.clone()
+                        let code = json_i64(t, "exitCode") ?? 0
+                        let reason = json_str(t, "reason") ?? "Terminated"
+                        if code != 0 {
+                            health = elevate_health(health, Health.Failing)
+                            let hint = if reason == "OOMKilled" || code == 137 {
+                                "Container exceeded memory limit (SIGKILL / exit 137). Increase resources.limits.memory or fix memory leak."
+                            } else {
+                                "Container exited with non-zero code $code. Inspect logs ('l')."
+                            }
+                            findings.push(DiagnosticFinding {
+                                severity: Severity.Critical,
+                                title: "Container '$cname' terminated: $reason (exit $code)",
+                                evidence: "state.terminated: reason=$reason exitCode=$code",
+                                hint,
+                            })
+                        }
+                    }
+                }
+                if cs.get_view("lastState") is .Some(ls) {
+                    if ls.get_view("terminated") is .Some(t_v) {
+                        let t = t_v.clone()
+                        let code = json_i64(t, "exitCode") ?? 0
+                        let reason = json_str(t, "reason") ?? "Terminated"
+                        if is_running && is_ready {
+                            if reason == "OOMKilled" || code == 137 {
+                                findings.push(DiagnosticFinding {
+                                    severity: Severity.Warning,
+                                    title: "Previous termination of '$cname': OOMKilled (exit $code)",
+                                    evidence: "lastState.terminated: reason=$reason exitCode=$code (container is currently running & ready)",
+                                    hint: "Container recovered, but monitor memory usage and consider raising resources.limits.memory.",
+                                })
+                            } else if code != 0 {
+                                findings.push(DiagnosticFinding {
+                                    severity: Severity.Info,
+                                    title: "Previous termination of '$cname': $reason (exit $code)",
+                                    evidence: "lastState.terminated: reason=$reason exitCode=$code (container is currently running & ready)",
+                                    hint: "Container recovered; review previous logs if restarts recur.",
+                                })
+                            }
+                        } else if reason == "OOMKilled" || code == 137 {
+                            health = elevate_health(health, Health.Failing)
+                            findings.push(DiagnosticFinding {
+                                severity: Severity.Critical,
+                                title: "Last termination of '$cname': OOMKilled (exit $code)",
+                                evidence: "lastState.terminated: reason=$reason exitCode=$code",
+                                hint: "Increase container memory limit or investigate heap/RSS growth.",
+                            })
+                        } else if code != 0 {
+                            health = elevate_health(health, Health.Degraded)
+                            findings.push(DiagnosticFinding {
+                                severity: Severity.Warning,
+                                title: "Last termination of '$cname': $reason (exit $code)",
+                                evidence: "lastState.terminated: reason=$reason exitCode=$code",
+                                hint: "Review previous container logs to identify crash cause.",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    health
+}
+
+priv fn diagnose_pod(
+    obj: kube.DynamicObject,
+    mut findings: Vec<DiagnosticFinding>,
+    initial_health: Health,
+) -> Health {
+    let health = initial_health
+    if obj.metadata.deletion_timestamp.is_some() {
+        health = elevate_health(health, Health.Progressing)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Warning,
+            title: "Pod is terminating",
+            evidence: "metadata.deletionTimestamp is set",
+            hint: "Check finalizers or long terminationGracePeriodSeconds if stuck.",
+        })
+    }
+
+    let .Some(st) = parse_obj_field(obj, "status") else {
+        health = elevate_health(health, Health.Degraded)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Warning,
+            title: "Missing pod status",
+            evidence: "status object is absent",
+            hint: "Wait for kube-scheduler / kubelet to report pod status.",
+        })
+        return health
+    }
+
+    let phase = json_str(st, "phase") ?? ""
+    if phase == "Failed" {
+        health = elevate_health(health, Health.Failing)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Critical,
+            title: "Pod phase is Failed",
+            evidence: "status.phase = Failed",
+            hint: "Inspect container exit codes and logs ('l').",
+        })
+    } else if phase == "Unknown" {
+        health = elevate_health(health, Health.Failing)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Critical,
+            title: "Pod phase is Unknown",
+            evidence: "status.phase = Unknown",
+            hint: "Node communication may be lost; check node Ready status and kubelet.",
+        })
+    } else if phase == "Pending" {
+        health = elevate_health(health, Health.Degraded)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Warning,
+            title: "Pod is Pending",
+            evidence: "status.phase = Pending",
+            hint: "Check scheduling conditions, node capacity, and PVC bindings.",
+        })
+    }
+
+    if find_condition_status(st, "PodScheduled") is .Some((val, reason, msg)) {
+        if val == "False" {
+            health = elevate_health(health, Health.Failing)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Critical,
+                title: "Scheduling blocked ($reason)",
+                evidence: if msg.is_empty() { "PodScheduled=False" } else { msg },
+                hint: "Check node CPU/memory capacity, taints/tolerations, and nodeSelector/affinity.",
+            })
+        }
+    }
+
+    if find_condition_status(st, "Ready") is .Some((val, reason, msg)) {
+        if val == "False" && phase != "Succeeded" {
+            health = elevate_health(health, Health.Degraded)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Warning,
+                title: "Pod Ready condition is False",
+                evidence: if !msg.is_empty() { "$reason: $msg" } else { "Ready=False ($reason)" },
+                hint: "Verify readinessProbe endpoint and container startup health.",
+            })
+        }
+    }
+
+    health = diagnose_container_statuses(st, "initContainerStatuses", "init:", mut findings, health)
+    health = diagnose_container_statuses(st, "containerStatuses", "", mut findings, health)
+
+    health
+}
+
+priv fn diagnose_deployment(
+    obj: kube.DynamicObject,
+    mut findings: Vec<DiagnosticFinding>,
+    initial_health: Health,
+) -> Health {
+    let health = initial_health
+    let sp = parse_obj_field(obj, "spec")
+    let st = parse_obj_field(obj, "status")
+    let desired = if sp is .Some(s) { json_i64(s, "replicas") ?? 1 } else { 1 }
+    let ready = if st is .Some(s) { json_i64(s, "readyReplicas") ?? 0 } else { 0 }
+    let avail = if st is .Some(s) { json_i64(s, "availableReplicas") ?? 0 } else { 0 }
+
+    if desired > 0 && ready == 0 {
+        health = elevate_health(health, Health.Failing)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Critical,
+            title: "Zero ready replicas ($ready/$desired)",
+            evidence: "spec.replicas=$desired, status.readyReplicas=$ready, status.availableReplicas=$avail",
+            hint: "Switch to ':pods' and press 'X' on failing pods belonging to this Deployment.",
+        })
+    } else if ready < desired {
+        health = elevate_health(health, Health.Degraded)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Warning,
+            title: "Replica deficit ($ready/$desired ready)",
+            evidence: "spec.replicas=$desired, status.readyReplicas=$ready, status.availableReplicas=$avail",
+            hint: "Rollout is incomplete or pods are failing readiness checks.",
+        })
+    }
+
+    if st is .Some(sv) {
+        if find_condition_status(sv, "Progressing") is .Some((val, reason, msg)) {
+            if val == "False" {
+                health = elevate_health(health, Health.Failing)
+                findings.push(DiagnosticFinding {
+                    severity: Severity.Critical,
+                    title: "Rollout stalled: $reason",
+                    evidence: if msg.is_empty() { "Progressing=False" } else { msg },
+                    hint: "Check ReplicaSet events and pod failure reasons; consider rolling back.",
+                })
+            }
+        }
+        if find_condition_status(sv, "Available") is .Some((val, reason, msg)) {
+            if val == "False" {
+                health = elevate_health(health, Health.Degraded)
+                findings.push(DiagnosticFinding {
+                    severity: Severity.Warning,
+                    title: "Deployment unavailable: $reason",
+                    evidence: if msg.is_empty() { "Available=False" } else { msg },
+                    hint: "Minimum availability threshold is not met.",
+                })
+            }
+        }
+    }
+    health
+}
+
+priv fn diagnose_node(
+    obj: kube.DynamicObject,
+    mut findings: Vec<DiagnosticFinding>,
+    initial_health: Health,
+) -> Health {
+    let health = initial_health
+    if parse_obj_field(obj, "spec") is .Some(sp) {
+        if json_bool(sp, "unschedulable") ?? false {
+            health = elevate_health(health, Health.Degraded)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Warning,
+                title: "Node is cordoned (unschedulable)",
+                evidence: "spec.unschedulable = true",
+                hint: "New pods will not be scheduled onto this node until uncordoned.",
+            })
+        }
+    }
+    if parse_obj_field(obj, "status") is .Some(sv) {
+        if find_condition_status(sv, "Ready") is .Some((val, reason, msg)) {
+            if val != "True" {
+                health = elevate_health(health, Health.Failing)
+                findings.push(DiagnosticFinding {
+                    severity: Severity.Critical,
+                    title: "Node is NotReady ($reason)",
+                    evidence: if msg.is_empty() { "Ready=$val" } else { msg },
+                    hint: "Check kubelet health, container runtime, and node network connectivity.",
+                })
+            }
+        }
+        let pressure_types: Vec<str> = ["MemoryPressure", "DiskPressure", "PIDPressure", "NetworkUnavailable"]
+        for i in 0u64..pressure_types.len() {
+            let pt = pressure_types[i]
+            if find_condition_status(sv, pt) is .Some((val, reason, msg)) {
+                if val == "True" {
+                    health = elevate_health(health, Health.Degraded)
+                    findings.push(DiagnosticFinding {
+                        severity: Severity.Warning,
+                        title: "Node pressure condition: $pt",
+                        evidence: if msg.is_empty() { "$pt=True ($reason)" } else { msg },
+                        hint: "Evictions may occur; free node resources or scale cluster capacity.",
+                    })
+                }
+            }
+        }
+    }
+    health
+}
+
+priv fn diagnose_statefulset(
+    obj: kube.DynamicObject,
+    mut findings: Vec<DiagnosticFinding>,
+    initial_health: Health,
+) -> Health {
+    let health = initial_health
+    let sp = parse_obj_field(obj, "spec")
+    let st = parse_obj_field(obj, "status")
+    let desired = if sp is .Some(s) { json_i64(s, "replicas") ?? 1 } else { 1 }
+    let ready = if st is .Some(s) { json_i64(s, "readyReplicas") ?? 0 } else { 0 }
+
+    if desired > 0 && ready == 0 {
+        health = elevate_health(health, Health.Failing)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Critical,
+            title: "Zero ready replicas ($ready/$desired)",
+            evidence: "spec.replicas=$desired, status.readyReplicas=$ready",
+            hint: "Switch to ':pods' and inspect StatefulSet pods and PVC bindings.",
+        })
+    } else if ready < desired {
+        health = elevate_health(health, Health.Degraded)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Warning,
+            title: "StatefulSet replica deficit ($ready/$desired ready)",
+            evidence: "spec.replicas=$desired, status.readyReplicas=$ready",
+            hint: "Check ordered pod startup, readinessProbes, and volume mounts.",
+        })
+    }
+    health
+}
+
+priv fn diagnose_daemonset(
+    obj: kube.DynamicObject,
+    mut findings: Vec<DiagnosticFinding>,
+    initial_health: Health,
+) -> Health {
+    let health = initial_health
+    let .Some(st) = parse_obj_field(obj, "status") else { return health }
+    let desired = json_i64(st, "desiredNumberScheduled") ?? 0
+    let ready = json_i64(st, "numberReady") ?? 0
+    let unavail = json_i64(st, "numberUnavailable") ?? 0
+
+    if desired > 0 && ready == 0 {
+        health = elevate_health(health, Health.Failing)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Critical,
+            title: "Zero ready DaemonSet pods ($ready/$desired)",
+            evidence: "desiredNumberScheduled=$desired, numberReady=$ready, numberUnavailable=$unavail",
+            hint: "Inspect DaemonSet pod events, node taints, and container logs.",
+        })
+    } else if unavail > 0 || ready < desired {
+        health = elevate_health(health, Health.Degraded)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Warning,
+            title: "DaemonSet pods unavailable ($ready/$desired ready)",
+            evidence: "desiredNumberScheduled=$desired, numberReady=$ready, numberUnavailable=$unavail",
+            hint: "Check nodes with unready DaemonSet pods.",
+        })
+    }
+    health
+}
+
+priv fn diagnose_replicaset(
+    obj: kube.DynamicObject,
+    mut findings: Vec<DiagnosticFinding>,
+    initial_health: Health,
+) -> Health {
+    let health = initial_health
+    let sp = parse_obj_field(obj, "spec")
+    let st = parse_obj_field(obj, "status")
+    let desired = if sp is .Some(s) { json_i64(s, "replicas") ?? 1 } else { 1 }
+    let ready = if st is .Some(s) { json_i64(s, "readyReplicas") ?? 0 } else { 0 }
+
+    if desired > 0 && ready == 0 {
+        health = elevate_health(health, Health.Failing)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Critical,
+            title: "Zero ready replicas ($ready/$desired)",
+            evidence: "spec.replicas=$desired, status.readyReplicas=$ready",
+            hint: "Inspect pods owned by this ReplicaSet.",
+        })
+    } else if ready < desired {
+        health = elevate_health(health, Health.Degraded)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Warning,
+            title: "ReplicaSet replica deficit ($ready/$desired ready)",
+            evidence: "spec.replicas=$desired, status.readyReplicas=$ready",
+            hint: "Pods owned by this ReplicaSet are not all ready.",
+        })
+    }
+    health
+}
+
+priv fn diagnose_job(
+    obj: kube.DynamicObject,
+    mut findings: Vec<DiagnosticFinding>,
+    initial_health: Health,
+) -> Health {
+    let health = initial_health
+    let .Some(st) = parse_obj_field(obj, "status") else { return health }
+    let failed = json_i64(st, "failed") ?? 0
+    if find_condition_status(st, "Failed") is .Some((val, reason, msg)) {
+        if val == "True" {
+            health = elevate_health(health, Health.Failing)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Critical,
+                title: "Job failed ($reason)",
+                evidence: if msg.is_empty() { "Failed=True, status.failed=$failed" } else { msg },
+                hint: "Inspect Job pods and container logs ('l') to see why the task exited non-zero.",
+            })
+            return health
+        }
+    }
+    if failed > 0 {
+        health = elevate_health(health, Health.Failing)
+        findings.push(DiagnosticFinding {
+            severity: Severity.Critical,
+            title: "Job has $failed failed pod(s)",
+            evidence: "status.failed = $failed",
+            hint: "Inspect failed Job pod logs ('l') and backoffLimit.",
+        })
+    }
+    health
+}
+
+priv fn diagnose_argo_app(
+    obj: kube.DynamicObject,
+    mut findings: Vec<DiagnosticFinding>,
+    initial_health: Health,
+) -> Health {
+    let health = initial_health
+    let .Some(sv) = parse_obj_field(obj, "status") else { return health }
+
+    if sv.get_view("health") is .Some(hv) {
+        let hstatus = json_str(hv.clone(), "status") ?? ""
+        let hmsg = json_str(hv.clone(), "message") ?? ""
+        if hstatus == "Degraded" || hstatus == "Missing" {
+            health = elevate_health(health, Health.Failing)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Critical,
+                title: "Argo CD Application health is $hstatus",
+                evidence: if hmsg.is_empty() { "status.health.status = $hstatus" } else { hmsg },
+                hint: "Inspect degraded/missing child resources synced by this Application.",
+            })
+        } else if hstatus == "Progressing" {
+            health = elevate_health(health, Health.Progressing)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Info,
+                title: "Argo CD Application is Progressing",
+                evidence: if hmsg.is_empty() { "status.health.status = Progressing" } else { hmsg },
+                hint: "Rollout or sync is currently in progress.",
+            })
+        } else if hstatus == "Suspended" || hstatus == "Unknown" {
+            health = elevate_health(health, Health.Degraded)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Warning,
+                title: "Argo CD Application health is $hstatus",
+                evidence: if hmsg.is_empty() { "status.health.status = $hstatus" } else { hmsg },
+                hint: "Verify Argo CD application controller and child resource health.",
+            })
+        }
+    }
+
+    if sv.get_view("sync") is .Some(sync_v) {
+        let sstatus = json_str(sync_v.clone(), "status") ?? ""
+        if sstatus == "OutOfSync" {
+            health = elevate_health(health, Health.Degraded)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Warning,
+                title: "Argo CD Application is OutOfSync",
+                evidence: "status.sync.status = OutOfSync",
+                hint: "Live cluster state differs from Git target revision; review diff or trigger sync.",
+            })
+        } else if sstatus == "Unknown" {
+            health = elevate_health(health, Health.Degraded)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Warning,
+                title: "Argo CD Application sync status is Unknown",
+                evidence: "status.sync.status = Unknown",
+                hint: "Check repository connectivity and manifest generation errors.",
+            })
+        }
+    }
+
+    if sv.get_view("operationState") is .Some(op_v) {
+        let phase = json_str(op_v.clone(), "phase") ?? ""
+        let omsg = json_str(op_v.clone(), "message") ?? ""
+        if phase == "Failed" || phase == "Error" {
+            health = elevate_health(health, Health.Failing)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Critical,
+                title: "Argo CD sync operation $phase",
+                evidence: if omsg.is_empty() { "status.operationState.phase = $phase" } else { omsg },
+                hint: "Inspect sync operation errors and retry sync once fixed.",
+            })
+        } else if phase == "Running" {
+            health = elevate_health(health, Health.Progressing)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Info,
+                title: "Argo CD sync operation Running",
+                evidence: if omsg.is_empty() { "status.operationState.phase = Running" } else { omsg },
+                hint: "Wait for the active sync operation to complete.",
+            })
+        }
+    }
+
+    if sv.get_view("conditions") is .Some(conds) {
+        for i in 0u64..conds.len() {
+            if conds.at_view(i) is .Some(cv) {
+                let c = cv.clone()
+                let ctype = json_str(c, "type") ?? ""
+                let cmsg = json_str(c, "message") ?? ""
+                if !ctype.is_empty() {
+                    let is_err = ctype.contains("Error")
+                    if is_err {
+                        health = elevate_health(health, Health.Failing)
+                    } else {
+                        health = elevate_health(health, Health.Degraded)
+                    }
+                    findings.push(DiagnosticFinding {
+                        severity: if is_err { Severity.Critical } else { Severity.Warning },
+                        title: "Argo CD condition: $ctype",
+                        evidence: if cmsg.is_empty() { ctype } else { cmsg },
+                        hint: "Check Argo CD Application spec, repo credentials, and target cluster.",
+                    })
+                }
+            }
+        }
+    }
+
+    health
+}
+
+priv fn diagnose_gitops(
+    obj: kube.DynamicObject,
+    mut findings: Vec<DiagnosticFinding>,
+    initial_health: Health,
+) -> Health {
+    let health = initial_health
+    if parse_obj_field(obj, "spec") is .Some(sp) {
+        if json_bool(sp, "suspend") ?? false {
+            health = elevate_health(health, Health.Degraded)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Warning,
+                title: "GitOps reconciliation is suspended",
+                evidence: "spec.suspend = true",
+                hint: "Press 't' to resume reconciliation (requires write mode).",
+            })
+        }
+    }
+    let req_at = obj.metadata.annotations.get_cloned("reconcile.fluxcd.io/requestedAt") ?? ""
+    if parse_obj_field(obj, "status") is .Some(sv) {
+        let handled_at = json_str(sv, "lastHandledReconcileAt") ?? ""
+        if !req_at.is_empty() && req_at != handled_at {
+            health = elevate_health(health, Health.Progressing)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Warning,
+                title: "Reconciliation requested and pending",
+                evidence: "requestedAt=$req_at, lastHandled=$handled_at",
+                hint: "Wait for Flux controller to pick up the annotation or press 'r' to refresh.",
+            })
+        }
+        let applied = json_str(sv, "lastAppliedRevision") ?? ""
+        let attempted = json_str(sv, "lastAttemptedRevision") ?? ""
+        if !applied.is_empty() && !attempted.is_empty() && applied != attempted {
+            health = elevate_health(health, Health.Degraded)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Warning,
+                title: "Revision drift detected",
+                evidence: "applied=${short_flux_revision(applied)} vs attempted=${short_flux_revision(attempted)}",
+                hint: "Latest revision has not been applied yet; inspect the Ready condition and press 'a' to retry.",
+            })
+        }
+        if find_condition_status(sv, "Ready") is .Some((val, reason, msg)) {
+            if val == "Unknown" {
+                health = elevate_health(health, Health.Progressing)
+                findings.push(DiagnosticFinding {
+                    severity: Severity.Info,
+                    title: "GitOps Ready=Unknown ($reason)",
+                    evidence: if msg.is_empty() { "Ready=Unknown" } else { msg },
+                    hint: "Reconciliation is in progress; wait or press 'r' to refresh.",
+                })
+            } else if val != "True" {
+                health = elevate_health(health, Health.Failing)
+                let hint = if reason == "DependencyNotReady" {
+                    "Press 'R' to view dependsOn links and jump to the blocking resource."
+                } else if reason == "ArtifactFailed" || msg.contains("auth") || msg.contains("403") {
+                    "Press 'R' to jump to the sourceRef and check repository URL, ref, and credentials."
+                } else {
+                    "Inspect manifest validation/dry-run errors and press 'a' to reconcile again."
+                }
+                findings.push(DiagnosticFinding {
+                    severity: Severity.Critical,
+                    title: "GitOps Ready=False ($reason)",
+                    evidence: if msg.is_empty() { "Ready=$val" } else { msg },
+                    hint,
+                })
+            }
+        }
+    }
+    health
+}
+
+priv fn diagnose_helm(
+    obj: kube.DynamicObject,
+    mut findings: Vec<DiagnosticFinding>,
+    initial_health: Health,
+) -> Health {
+    let health = initial_health
+    if parse_obj_field(obj, "status") is .Some(sv) {
+        let st = json_str(sv, "status") ?? "unknown"
+        let rev = json_i64(sv, "revision") ?? 0
+        let hist_n = json_i64(sv, "revisions") ?? 1
+        if st == "failed" {
+            health = elevate_health(health, Health.Failing)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Critical,
+                title: "Helm release revision $rev failed",
+                evidence: "status=$st (history: $hist_n revision(s))",
+                hint: "Inspect release history with 'd', check related pod events/logs, or rollback via Helm CLI.",
+            })
+        } else if st.starts_with("pending") || st == "uninstalling" {
+            health = elevate_health(health, Health.Degraded)
+            findings.push(DiagnosticFinding {
+                severity: Severity.Warning,
+                title: "Helm release is in transitional state ($st)",
+                evidence: "revision=$rev",
+                hint: "A previous upgrade/install may be stuck; check hooks and Helm Secrets.",
+            })
+        }
+    }
+    health
+}
+
+priv fn severity_rank(s: Severity) -> u8 {
+    match s {
+        Severity.Critical => 0u8,
+        Severity.Warning => 1u8,
+        Severity.Info => 2u8,
+    }
+}
+
+/// Runs deterministic incident diagnostics on `obj` with pre-filtered `related_events`.
+pub fn diagnose_object_with_related(
+    obj: kube.DynamicObject,
+    kind: ResourceKind,
+    related_events: Vec<kube.DynamicObject>,
+) -> IncidentReport {
+    let k = kind.api_resource.kind.clone()
+    let ns = (obj.metadata.r#namespace ?? "").clone()
+    let name = (obj.metadata.name ?? "<unnamed>").clone()
+    let findings: Vec<DiagnosticFinding> = []
+    let health = Health.Healthy
+
+    if k == "Pod" {
+        health = diagnose_pod(obj, mut findings, health)
+    } else if k == "Deployment" {
+        health = diagnose_deployment(obj, mut findings, health)
+    } else if k == "StatefulSet" {
+        health = diagnose_statefulset(obj, mut findings, health)
+    } else if k == "DaemonSet" {
+        health = diagnose_daemonset(obj, mut findings, health)
+    } else if k == "ReplicaSet" {
+        health = diagnose_replicaset(obj, mut findings, health)
+    } else if k == "Job" {
+        health = diagnose_job(obj, mut findings, health)
+    } else if k == "Node" {
+        health = diagnose_node(obj, mut findings, health)
+    } else if kind.is_helm() {
+        health = diagnose_helm(obj, mut findings, health)
+    } else if kind.api_resource.group == "argoproj.io" {
+        health = diagnose_argo_app(obj, mut findings, health)
+    } else if kind.is_gitops() {
+        health = diagnose_gitops(obj, mut findings, health)
+    } else if parse_obj_field(obj, "status") is .Some(sv) {
+        if find_condition_status(sv, "Ready") is .Some((val, reason, msg)) {
+            if val == "False" {
+                health = elevate_health(health, Health.Failing)
+                findings.push(DiagnosticFinding {
+                    severity: Severity.Critical,
+                    title: "$k Ready=False ($reason)",
+                    evidence: if msg.is_empty() { "Ready=False" } else { msg },
+                    hint: "Inspect resource status and controller events.",
+                })
+            }
+        }
+    }
+
+    // Correlate cluster Warning events targeting this object
+    let warning_events: Vec<str> = []
+    for i in 0u64..related_events.len() {
+        let ev = related_events[i]
+        let et = if parse_obj_field(ev, "type") is .Some(v) { v.as_str() ?? "Normal" } else { "Normal" }
+        let er = if parse_obj_field(ev, "reason") is .Some(v) { v.as_str() ?? "-" } else { "-" }
+        let em = if parse_obj_field(ev, "message") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if et == "Warning" {
+            warning_events.push("[$er] $em")
+            health = elevate_health(health, Health.Degraded)
+        }
+    }
+
+    if !warning_events.is_empty() && findings.is_empty() {
+        findings.push(DiagnosticFinding {
+            severity: Severity.Warning,
+            title: "${warning_events.len()} recent Warning event(s) recorded",
+            evidence: warning_events[0].clone(),
+            hint: "Review recent events below for transient or recurring cluster issues.",
+        })
+    }
+
+    // Order findings by severity (Critical > Warning > Info) so headline surfaces the most urgent issue
+    findings.sort_by { a, b =>
+        severity_rank(a.severity).cmp(severity_rank(b.severity))
+    }
+
+    let headline = if findings.is_empty() {
+        "No active anomalies detected for $k/$name."
+    } else {
+        "${findings.len()} finding(s) detected: ${findings[0].title}"
+    }
+
+    IncidentReport {
+        target_kind: k,
+        target_namespace: ns,
+        target_name: name,
+        health,
+        headline,
+        findings,
+        warning_events,
+    }
+}
+
+/// Runs sofka-style deterministic incident diagnostics on `obj` and `cluster_events`.
+pub fn diagnose_object(
+    kind: ResourceKind,
+    obj: kube.DynamicObject,
+    cluster_events: Vec<kube.DynamicObject>,
+) -> IncidentReport {
+    let k = kind.api_resource.kind.clone()
+    let ns = (obj.metadata.r#namespace ?? "").clone()
+    let name = (obj.metadata.name ?? "<unnamed>").clone()
+    let related = filter_related_events(cluster_events, k, ns, name)
+    diagnose_object_with_related(obj, kind, related)
+}

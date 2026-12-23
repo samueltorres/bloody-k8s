@@ -1,0 +1,3583 @@
+namespace bloody_k8s
+
+/// Messages routed through `tui.Runtime` (from widgets or background worker).
+@derive(std.Eq, std.Show)
+pub enum Msg {
+    Backend { reply: BackendReply },
+    ConfirmDelete,
+    CancelOverlay,
+    SelectRow { idx: u64 },
+    Quit,
+}
+
+/// Active primary view mode.
+@derive(std.Eq, std.Show, Copy)
+pub enum ViewMode {
+    Table,
+    Yaml,
+    Describe,
+    Logs,
+    Diagnostics,
+    Relations,
+    Triage,
+    Rollout,
+    Diff,
+}
+
+/// Active modal/palette overlay.
+@derive(std.Eq, std.Show, Copy)
+pub enum OverlayMode {
+    None,
+    CommandPalette,
+    Filter,
+    DetailFilter,
+    NamespacePicker,
+    ContextPicker,
+    ThemePicker,
+    ConfirmDelete,
+    Help,
+}
+
+/// Quick severity filter for Pod Logs view.
+@derive(std.Eq, std.Show, Copy)
+pub enum LogLevelFilter {
+    All,
+    Warn,
+    Error,
+}
+
+pub fn LogLevelFilter.label(f: LogLevelFilter) -> str {
+    match f {
+        LogLevelFilter.All => "ALL",
+        LogLevelFilter.Warn => "WARN+",
+        LogLevelFilter.Error => "ERROR",
+    }
+}
+
+/// Returns true if `line` satisfies the active `LogLevelFilter`.
+pub fn line_matches_level(line: str, level: LogLevelFilter) -> bool {
+    match level {
+        LogLevelFilter.All => true,
+        LogLevelFilter.Error => {
+            let low = ascii_lower(line)
+            low.contains("error") || low.contains("fatal") || low.contains("oomkilled") || low.contains("panic") || low.contains("crit")
+        },
+        LogLevelFilter.Warn => {
+            let low = ascii_lower(line)
+            low.contains("warn") || low.contains("error") || low.contains("fatal") || low.contains("oomkilled") || low.contains("panic") || low.contains("crit")
+        },
+    }
+}
+
+/// Returns non-overlapping byte ranges `(start, end)` in `line` matching `query`.
+/// Uses `ascii_lower` when `!case_sensitive`, which preserves byte offsets 1:1 with `line`.
+pub fn line_match_ranges(line: str, query: str, case_sensitive: bool) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    if query.is_empty() || line.is_empty() {
+        return ranges
+    }
+    let hay = if case_sensitive { line } else { ascii_lower(line) }
+    let needle = if case_sensitive { query } else { ascii_lower(query) }
+    let nlen = needle.len()
+    if nlen == 0 || nlen > hay.len() {
+        return ranges
+    }
+    let pos = 0u64
+    while pos + nlen <= hay.len() {
+        let found: Option<u64> = try {
+            Option.Some(hay.find_from(needle, pos)?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        let .Some(idx) = found else { break }
+        if idx < line.len() && idx + nlen <= line.len() && line.is_char_boundary(idx) && line.is_char_boundary(idx + nlen) {
+            ranges.push((idx, idx + nlen))
+        }
+        pos = idx + nlen
+    }
+    ranges
+}
+
+/// Transient toast notice shown in the bottom feedback strip.
+@derive(std.Eq, std.Show)
+pub struct ToastNotice {
+    pub kind: tui.kit.ToastKind,
+    pub text: str,
+}
+
+/// Complete retained TUI application state (pure, non-linear, testable in `tui.TestApp`).
+pub struct AppState {
+    pub catalog: Vec<ResourceKind>,
+    pub active_kind: ResourceKind,
+    pub context_name: str,
+    pub contexts: Vec<str>,
+    pub server_version: str,
+    pub active_namespace: Option<str>,
+    pub namespaces: Vec<str>,
+    pub read_only: bool,
+    pub read_only_locked: bool = false,
+    pub demo_mode: bool,
+    pub demo: Option<DemoCluster>,
+    pub loading: bool,
+    pub spinner_frame: u64,
+    pub now_secs: i64,
+
+    // Raw objects, instant cache & zero-reparse projected rows
+    pub objects: Vec<kube.DynamicObject>,
+    pub events: Vec<kube.DynamicObject>,
+    pub cache: Map<str, Vec<kube.DynamicObject>>,
+    pub table_cache: Map<str, FastTableResult>,
+    pub custom_col_titles: Option<Vec<str>>,
+    pub cached_cols: Vec<tui.kit.TableCol>,
+    pub all_rows: Vec<ResourceRow>,
+    pub rows: Vec<ResourceRow>,
+    pub table: tui.kit.TableState,
+    pub selected_uids: Set<str>,
+    pub filter_query: str,
+    pub last_fetch_ms: Option<u64>,
+    pub prewarmed: bool,
+    pub ticks_since_refresh: u64,
+
+    // View & overlay state
+    pub view_mode: ViewMode,
+    pub overlay: OverlayMode,
+    pub detail_title: str,
+    pub detail_lines: Vec<str>,
+    pub detail_object: Option<kube.DynamicObject> = .None,
+    pub secret_decoded: bool = false,
+    pub detail_scroll: u64,
+    pub detail_filter_query: str,
+    pub detail_filter_input: str,
+    pub detail_filter_mode: bool,
+    pub detail_case_sensitive: bool,
+    pub log_level_filter: LogLevelFilter,
+    pub log_follow: bool,
+    pub log_pod_namespace: str,
+    pub log_pod_name: str,
+    pub log_last_poll_ns: u64,
+    pub log_containers: Vec<str> = [],
+    pub log_container_idx: u64 = 0,
+    pub log_previous: bool = false,
+    pub log_json_pretty: bool = false,
+    pub log_raw_lines: Vec<str> = [],
+    pub log_workload_pods: Vec<(str, str)> = [],
+    pub log_workload_auto: Option<(kube.ApiResource, str, str)> = .None,
+    pub detail_filtered_indices: Vec<u64>,
+    pub detail_match_cursor: u64,
+    pub detail_gen: u64 = 0,
+    pub incident: Option<IncidentReport>,
+    pub relations: Option<ResourceRelations>,
+    pub relations_cursor: u64,
+    pub triage: Option<TriageReport> = .None,
+    pub triage_cursor: u64 = 0,
+    pub rollout: Option<RolloutHistory> = .None,
+    pub rollout_cursor: u64 = 0,
+    pub snapshot_bookmarks: Map<str, SnapshotBookmark> = Map.new(),
+    pub diff_report: Option<SnapshotDiffReport> = .None,
+    pub diff_cursor: u64 = 0,
+    pub nav_history: NavHistory = NavHistory {},
+    pub view_pins: Vec<ViewPin> = [],
+    pub pending_select_name: Option<(str, str)>,
+    pub pending_clipboard: Option<str> = .None,
+
+    // Interactive inputs & picker cursors
+    pub palette_input: str,
+    pub palette_cursor: u64,
+    pub filter_input: str,
+    pub picker_cursor: u64,
+
+    // Theme, custom columns & persistent config state
+    pub theme_name: str,
+    pub appearance: AppearanceMode,
+    pub system_is_light: bool,
+    pub custom_colors: Map<str, str>,
+    pub custom_views: Map<str, CustomViewConfig>,
+    pub wide_mode: bool,
+    pub theme_before_picker: str,
+    pub appearance_before_picker: AppearanceMode,
+    pub config_dirty: bool,
+
+    // Feedback & outbound live worker commands
+    pub toast: Option<ToastNotice>,
+    pub toast_expires_ns: u64,
+    pub pending_cmds: Vec<BackendCmd>,
+    pub list_gen: u64,
+    pub viewport_rows: u64,
+}
+
+/// Creates a new `AppState` in either demo mode or live cluster mode.
+pub fn AppState.new(
+    demo_mode: bool,
+    read_only: bool,
+    initial_namespace: Option<str>,
+    initial_resource: Option<str>,
+    initial_context: str,
+    now_secs: i64,
+) -> AppState {
+    let catalog = default_catalog()
+    let active_kind = if initial_resource is .Some(q) {
+        resolve_resource(catalog, q) ?? catalog[0].clone()
+    } else {
+        catalog[0].clone()
+    }
+
+    let (demo_opt, ctx_name, contexts, namespaces, eff_now): (Option<DemoCluster>, str, Vec<str>, Vec<str>, i64) = if demo_mode {
+        let d = DemoCluster.default()
+        let cn = d.context_name.clone()
+        let cs = d.contexts.clone()
+        let nss = d.namespaces.clone()
+        let ts = d.now_secs
+        (.Some(d), cn, cs, nss, ts)
+    } else {
+        let cn = if initial_context.is_empty() { "connecting..." } else { initial_context.clone() }
+        (.None, cn, [], ["default", "kube-system"], now_secs)
+    }
+
+    let st = AppState {
+        catalog,
+        active_kind,
+        context_name: ctx_name,
+        contexts,
+        server_version: if demo_mode { "v1.31.2-demo" } else { "" },
+        active_namespace: initial_namespace.clone(),
+        namespaces,
+        read_only,
+        read_only_locked: false,
+        demo_mode,
+        demo: demo_opt,
+        loading: !demo_mode,
+        spinner_frame: 0,
+        now_secs: eff_now,
+        objects: [],
+        events: [],
+        cache: Map.new(),
+        table_cache: Map.new(),
+        custom_col_titles: .None,
+        cached_cols: columns_for_kind(active_kind, initial_namespace.is_none()),
+        all_rows: [],
+        rows: [],
+        table: tui.kit.TableState.new(),
+        selected_uids: Set.new(),
+        filter_query: "",
+        last_fetch_ms: .None,
+        prewarmed: false,
+        ticks_since_refresh: 0,
+        view_mode: ViewMode.Table,
+        overlay: OverlayMode.None,
+        detail_title: "",
+        detail_lines: [],
+        detail_object: .None,
+        secret_decoded: false,
+        detail_scroll: 0,
+        detail_filter_query: "",
+        detail_filter_input: "",
+        detail_filter_mode: true,
+        detail_case_sensitive: false,
+        log_level_filter: LogLevelFilter.All,
+        log_follow: true,
+        log_pod_namespace: "",
+        log_pod_name: "",
+        log_last_poll_ns: 0u64,
+        log_containers: [],
+        log_container_idx: 0,
+        log_previous: false,
+        log_json_pretty: false,
+        log_raw_lines: [],
+        log_workload_pods: [],
+        log_workload_auto: .None,
+        detail_filtered_indices: [],
+        detail_match_cursor: 0,
+        detail_gen: 0,
+        incident: .None,
+        relations: .None,
+        relations_cursor: 0,
+        triage: .None,
+        triage_cursor: 0,
+        rollout: .None,
+        rollout_cursor: 0,
+        snapshot_bookmarks: Map.new(),
+        diff_report: .None,
+        diff_cursor: 0,
+        nav_history: NavHistory {},
+        view_pins: [],
+        pending_select_name: .None,
+        pending_clipboard: .None,
+        palette_input: "",
+        palette_cursor: 0,
+        filter_input: "",
+        picker_cursor: 0,
+        theme_name: "charm",
+        appearance: AppearanceMode.Auto,
+        system_is_light: false,
+        custom_colors: Map.new(),
+        custom_views: Map.new(),
+        wide_mode: false,
+        theme_before_picker: "charm",
+        appearance_before_picker: AppearanceMode.Auto,
+        config_dirty: false,
+        toast: .None,
+        toast_expires_ns: 0u64,
+        pending_cmds: [],
+        list_gen: 0,
+        viewport_rows: 20,
+    }
+
+    if demo_mode {
+        st.reload_current()
+    } else {
+        // Queue List FIRST so worker #1 fetches pods immediately at t=0ms,
+        // while workers #2-#4 run Events, BootstrapMeta, and CRD Discovery in parallel!
+        st.queue_live_list()
+        st.pending_cmds.push(BackendCmd.BootstrapMeta)
+        st.pending_cmds.push(BackendCmd.Discover)
+    }
+
+    st
+}
+
+/// Sets a toast notification (auto-dismisses after 3 seconds or on next keypress).
+pub fn AppState.set_toast(mut s: AppState, kind: tui.kit.ToastKind, text: str) {
+    s.toast = .Some(ToastNotice { kind, text: text.clone() })
+    s.toast_expires_ns = 0u64
+}
+
+/// Returns whether the active UI should render in light mode.
+pub fn AppState.is_light(s: AppState) -> bool {
+    resolve_is_light(s.appearance, s.system_is_light)
+}
+
+/// Returns the active sofka-style `CustomViewConfig` matching `s.active_kind`, if any.
+pub fn AppState.active_custom_view(s: AppState) -> Option<CustomViewConfig> {
+    resolve_custom_view(s.custom_views, s.active_kind)
+}
+
+/// Applies the `sort` directive from the active `CustomViewConfig` (if configured).
+pub fn AppState.apply_initial_view_sort(mut s: AppState) {
+    let .Some(view) = s.active_custom_view() else { return }
+    let .Some(sort_str) = view.sort else { return }
+    let .Some((col_lower, desc)) = parse_sort_spec(sort_str) else { return }
+    s.sync_cached_cols()
+    if find_col_index_by_title(s.cached_cols, col_lower) is .Some(idx) {
+        s.table.sort = .Some(tui.kit.TableSort { col: idx, desc })
+    }
+}
+
+/// Toggles wide mode (`w` / `:wide`) to reveal or hide `wide: true` custom columns.
+pub fn AppState.toggle_wide_mode(mut s: AppState) {
+    s.wide_mode = !s.wide_mode
+    let label = if s.wide_mode { "ON" } else { "OFF" }
+    s.set_toast(tui.kit.ToastKind.Info, "Wide columns: $label")
+    if s.active_custom_view().is_some() {
+        s.reproject_objects()
+    } else {
+        s.sync_cached_cols()
+    }
+}
+
+/// Applies loaded `AppConfig` theme, appearance mode, custom colors, and custom column views onto `AppState`.
+pub fn AppState.apply_config(mut s: AppState, cfg: AppConfig) {
+    let (fam, explicit_app) = split_theme_and_appearance(cfg.theme)
+    s.theme_name = fam
+    s.appearance = if explicit_app is .Some(a) { a } else { parse_appearance(cfg.appearance) }
+    s.custom_colors = cfg.custom_colors.clone()
+    s.custom_views = cfg.views.clone()
+    s.view_pins = cfg.pins.clone()
+    if s.active_custom_view().is_some() {
+        s.custom_col_titles = .None
+        s.apply_initial_view_sort()
+        if s.demo_mode {
+            s.reproject_objects()
+        } else {
+            // Ensure any already-queued initial List uses full objects for custom JSON Pointers
+            for i in 0u64..s.pending_cmds.len() {
+                if s.pending_cmds[i] is BackendCmd.List { api_resource, r#namespace, gen, prewarm, force_full: _ } {
+                    let ar_c = api_resource.clone()
+                    let ns_c = r#namespace.clone()
+                    s.pending_cmds[i] = BackendCmd.List {
+                        api_resource: ar_c,
+                        r#namespace: ns_c,
+                        gen,
+                        prewarm,
+                        force_full: true,
+                    }
+                }
+            }
+            s.sync_cached_cols()
+        }
+    }
+}
+
+/// Exports the current user-configurable settings as `AppConfig` for persistence.
+pub fn AppState.to_config(s: AppState) -> AppConfig {
+    AppConfig {
+        theme: s.theme_name.clone(),
+        appearance: s.appearance.id(),
+        read_only: s.read_only,
+        default_namespace: s.active_namespace.clone(),
+        default_resource: .Some(s.active_kind.api_resource.plural.clone()),
+        custom_colors: s.custom_colors.clone(),
+        views: s.custom_views.clone(),
+        pins: s.view_pins.clone(),
+    }
+}
+
+/// Opens the interactive Theme Picker modal (`T` / `:theme`) with live preview.
+pub fn AppState.open_theme_picker(mut s: AppState) {
+    let themes = builtin_themes()
+    s.theme_before_picker = s.theme_name.clone()
+    s.appearance_before_picker = s.appearance
+    let cur_idx = 0u64
+    for i in 0u64..themes.len() {
+        if themes[i].id == s.theme_name {
+            cur_idx = i
+            break
+        }
+    }
+    s.picker_cursor = cur_idx
+    s.overlay = OverlayMode.ThemePicker
+}
+
+/// Queues a live list + events fetch for the active resource and namespace.
+/// When `silent` is true (cache hit or auto-refresh), does not blank the table with a spinner.
+pub fn AppState.queue_live_list(mut s: AppState, silent: bool = false) {
+    if !silent {
+        s.loading = true
+    }
+    s.ticks_since_refresh = 0
+    s.list_gen += 1
+    s.pending_cmds.push(BackendCmd.List {
+        api_resource: s.active_kind.api_resource.clone(),
+        r#namespace: s.active_namespace.clone(),
+        gen: s.list_gen,
+        prewarm: false,
+        force_full: s.active_custom_view().is_some(),
+    })
+    s.pending_cmds.push(BackendCmd.FetchEvents {
+        r#namespace: s.active_namespace.clone(),
+    })
+}
+
+/// Silently pre-warms all 9 hot cluster resources in ONE single HTTP/2-multiplexed batch
+/// over the warm TLS connection so switching to `:deploy`, `:svc`, `:no`, `:sec`, `:cm`,
+/// `:ing`, `:sts`, `:ds`, `:jo` renders in 0ms.
+pub fn AppState.queue_prewarm(mut s: AppState) {
+    if s.demo_mode || s.prewarmed {
+        return
+    }
+    s.prewarmed = true
+    let hot: Vec<str> = ["deployments", "services", "nodes", "secrets", "configmaps", "ingresses", "statefulsets", "daemonsets", "jobs"]
+    let batch: Vec<kube.ApiResource> = []
+    for i in 0u64..hot.len() {
+        let plural = hot[i]
+        if plural == s.active_kind.api_resource.plural {
+            continue
+        }
+        if resolve_resource(s.catalog, plural) is .Some(rk) {
+            if resolve_custom_view(s.custom_views, rk).is_none() {
+                batch.push(rk.api_resource)
+            }
+        }
+    }
+    if !batch.is_empty() {
+        s.pending_cmds.push(BackendCmd.PrewarmBatch {
+            resources: batch,
+            r#namespace: s.active_namespace.clone(),
+        })
+    }
+}
+
+/// Reloads the active resource list (0ms from cache if warm + background refresh in live mode).
+pub fn AppState.reload_current(mut s: AppState) {
+    if s.demo_mode {
+        if s.demo is .Some(d) {
+            let ns_filter: Option<str> = if s.active_kind.is_namespaced() {
+                s.active_namespace.clone()
+            } else {
+                .None
+            }
+            s.objects = d.list(s.active_kind.api_resource.plural, ns_filter)
+            s.events = d.list("events", s.active_namespace)
+            s.loading = false
+            s.reproject_objects()
+        }
+    } else {
+        let eff_ns: Option<str> = if s.active_kind.is_namespaced() {
+            s.active_namespace.clone()
+        } else {
+            .None
+        }
+        let ck = resource_cache_key(s.active_kind.api_resource.plural, eff_ns)
+        let has_custom = s.active_custom_view().is_some()
+        if !has_custom && (s.table_cache.get_cloned(ck) is .Some(tbl)) {
+            s.custom_col_titles = .Some(tbl.col_titles)
+            s.objects = tbl.objects
+            s.all_rows = tbl.rows
+            s.loading = false
+            s.rebuild_rows()
+            s.queue_live_list(true)
+        } else if s.cache.get_cloned(ck) is .Some(cached_items) {
+            s.custom_col_titles = .None
+            s.objects = cached_items
+            s.loading = false
+            s.reproject_objects()
+            s.queue_live_list(true)
+        } else {
+            s.custom_col_titles = .None
+            s.objects = []
+            s.all_rows = []
+            s.rows = []
+            s.table = tui.kit.TableState.new()
+            s.queue_live_list(false)
+        }
+    }
+}
+
+/// Incrementally appends newly streamed objects and projects ONLY the new slice (O(page_size)).
+pub fn AppState.append_streamed_objects(mut s: AppState, new_items: Vec<kube.DynamicObject>) {
+    let all_ns = s.active_namespace.is_none()
+    let view_opt = s.active_custom_view()
+    let base_idx = s.objects.len()
+    for i in 0u64..new_items.len() {
+        let obj = new_items[i].clone()
+        let row = project_object_with_view(s.active_kind, obj, base_idx + i, all_ns, s.now_secs, view_opt, s.wide_mode)
+        s.objects.push(move obj)
+        s.all_rows.push(move row)
+    }
+    s.rebuild_rows()
+}
+
+/// Projects `s.objects` ONCE into `s.all_rows`, then applies filter & sort.
+pub fn AppState.reproject_objects(mut s: AppState) {
+    let all_ns = s.active_namespace.is_none()
+    let view_opt = s.active_custom_view()
+    let projected: Vec<ResourceRow> = Vec.with_capacity(s.objects.len())
+    for i in 0u64..s.objects.len() {
+        projected.push(project_object_with_view(s.active_kind, s.objects[i], i, all_ns, s.now_secs, view_opt, s.wide_mode))
+    }
+    s.all_rows = projected
+    s.rebuild_rows()
+}
+
+/// Updates `s.cached_cols` whenever active kind, namespace mode, custom views, or server-side Table columns change.
+pub fn AppState.sync_cached_cols(mut s: AppState) {
+    if s.active_custom_view() is .Some(v) {
+        s.cached_cols = effective_columns_for_kind(s.active_kind, s.active_namespace.is_none(), .Some(v), s.wide_mode)
+    } else if s.custom_col_titles is .Some(titles) {
+        s.cached_cols = table_cols_from_titles(titles)
+    } else {
+        s.cached_cols = columns_for_kind(s.active_kind, s.active_namespace.is_none())
+    }
+}
+
+/// Zero-reparse filter & sort over pre-projected `s.all_rows` (sub-millisecond on keystrokes),
+/// preserving the currently selected row by UID across refreshes.
+pub fn AppState.rebuild_rows(mut s: AppState) {
+    s.sync_cached_cols()
+    let prev_uid: Option<str> = if s.selected_row() is .Some(r) { .Some(r.uid) } else { .None }
+    let fq = ascii_lower(s.filter_query.trim())
+    let filtered: Vec<ResourceRow> = Vec.with_capacity(s.all_rows.len())
+
+    for i in 0u64..s.all_rows.len() {
+        let row = s.all_rows[i]
+        if fq.is_empty() || row.search_key.contains(fq) {
+            filtered.push(row.clone())
+        }
+    }
+
+    if s.table.sort is .Some(sort_spec) {
+        let col_idx = sort_spec.col
+        let desc = sort_spec.desc
+        filtered.sort_by { a, b =>
+            let ord = if col_idx < a.sort_keys.len() && col_idx < b.sort_keys.len() {
+                cmp_sort_key(a.sort_keys[col_idx], b.sort_keys[col_idx])
+            } else {
+                let av = if col_idx < a.cells.len() { a.cells[col_idx] } else { "" }
+                let bv = if col_idx < b.cells.len() { b.cells[col_idx] } else { "" }
+                av.cmp(bv)
+            }
+            if desc {
+                match ord {
+                    Ordering.Less => Ordering.Greater,
+                    Ordering.Greater => Ordering.Less,
+                    Ordering.Equal => Ordering.Equal,
+                }
+            } else {
+                ord
+            }
+        }
+    }
+
+    s.rows = filtered
+    if s.pending_select_name is .Some((target_ns, target_name)) {
+        let found_pending = for i in 0u64..s.rows.len() {
+            let r = s.rows[i]
+            let ns_ok = target_ns.is_empty() || r.r#namespace.is_empty() || r.r#namespace == target_ns
+            if r.name == target_name && ns_ok {
+                s.table.selected = i
+                s.pending_select_name = .None
+                break true
+            }
+        } else {
+            false
+        }
+        if !found_pending && !s.loading && !s.rows.is_empty() {
+            s.pending_select_name = .None
+        }
+    } else if prev_uid is .Some(uid) {
+        for i in 0u64..s.rows.len() {
+            if s.rows[i].uid == uid {
+                s.table.selected = i
+                break
+            }
+        }
+    }
+    s.table.clamp(s.rows.len(), s.viewport_rows)
+}
+
+/// Returns the currently highlighted `ResourceRow` (if any).
+pub fn AppState.selected_row(s: AppState) -> Option<ResourceRow> {
+    if s.rows.is_empty() || s.table.selected >= s.rows.len() {
+        .None
+    } else {
+        .Some(s.rows[s.table.selected].clone())
+    }
+}
+
+/// Returns the currently highlighted `kube.DynamicObject` (if any).
+pub fn AppState.selected_object(s: AppState) -> Option<kube.DynamicObject> {
+    let .Some(row) = s.selected_row() else { return .None }
+    if row.obj_idx < s.objects.len() {
+        .Some(s.objects[row.obj_idx].clone())
+    } else {
+        .None
+    }
+}
+
+/// Clears decoded Secret plaintext, detail buffers, and advances `detail_gen`
+/// so any in-flight async detail/log/rollout replies are discarded.
+pub fn AppState.clear_detail_state(mut s: AppState) {
+    s.secret_decoded = false
+    s.detail_lines = []
+    s.detail_object = .None
+    s.log_raw_lines = []
+    s.log_workload_pods = []
+    s.log_workload_auto = .None
+    s.detail_scroll = 0
+    s.detail_gen += 1
+}
+
+/// Captures the current view location for back/forward navigation history.
+pub fn AppState.current_nav_location(s: AppState) -> NavLocation {
+    let sel: Option<(str, str)> = if s.selected_row() is .Some(r) {
+        .Some((r.r#namespace.clone(), r.name.clone()))
+    } else {
+        .None
+    }
+    NavLocation {
+        plural: s.active_kind.api_resource.plural.clone(),
+        group: s.active_kind.api_resource.group.clone(),
+        r#namespace: s.active_namespace.clone(),
+        selected_name: sel,
+        filter_query: s.filter_query.clone(),
+    }
+}
+
+priv fn AppState.restore_nav_location(mut s: AppState, loc: NavLocation) {
+    let matched_kind: Option<ResourceKind> = .None
+    for i in 0u64..s.catalog.len() {
+        let rk = s.catalog[i]
+        if rk.api_resource.plural == loc.plural && rk.api_resource.group == loc.group {
+            matched_kind = .Some(rk.clone())
+            break
+        }
+    }
+    if matched_kind is .Some(kind) {
+        s.active_kind = kind
+    } else if resolve_resource(s.catalog, loc.plural) is .Some(kind) {
+        s.active_kind = kind
+    }
+    s.active_namespace = loc.r#namespace.clone()
+    s.selected_uids = Set.new()
+    s.filter_query = loc.filter_query.clone()
+    s.filter_input = loc.filter_query.clone()
+    s.pending_select_name = loc.selected_name.clone()
+    s.table = tui.kit.TableState.new()
+    s.clear_detail_state()
+    s.view_mode = ViewMode.Table
+    s.overlay = OverlayMode.None
+    s.apply_initial_view_sort()
+    s.reload_current()
+}
+
+/// Navigates back one step in the breadcrumb history (`Backspace` / `Ctrl+O`).
+pub fn AppState.nav_go_back(mut s: AppState) {
+    let cur = s.current_nav_location()
+    let .Some(loc) = s.nav_history.go_back(cur) else {
+        s.set_toast(tui.kit.ToastKind.Info, "No previous view in history")
+        return
+    }
+    let plural = loc.plural.clone()
+    s.restore_nav_location(loc)
+    s.set_toast(tui.kit.ToastKind.Info, "← Back to $plural")
+}
+
+/// Navigates forward one step in the breadcrumb history (`>` / `Ctrl+]`).
+pub fn AppState.nav_go_forward(mut s: AppState) {
+    let cur = s.current_nav_location()
+    let .Some(loc) = s.nav_history.go_forward(cur) else {
+        s.set_toast(tui.kit.ToastKind.Info, "No forward view in history")
+        return
+    }
+    let plural = loc.plural.clone()
+    s.restore_nav_location(loc)
+    s.set_toast(tui.kit.ToastKind.Info, "→ Forward to $plural")
+}
+
+/// Jumps to a saved `ViewPin` by 1-based slot (`1`..`9`).
+pub fn AppState.apply_view_pin(mut s: AppState, slot_1_based: u64) {
+    let .Some(pin) = get_view_pin_by_slot(s.view_pins, slot_1_based) else {
+        s.set_toast(tui.kit.ToastKind.Info, "No pin in slot #$slot_1_based — use :pin <name>")
+        return
+    }
+    let .Some(kind) = resolve_resource(s.catalog, pin.resource) else {
+        s.set_toast(tui.kit.ToastKind.Warn, "Pinned resource '${pin.resource}' not found in catalog")
+        return
+    }
+    s.nav_history.push(s.current_nav_location())
+    s.active_kind = kind
+    s.active_namespace = pin.r#namespace.clone()
+    s.selected_uids = Set.new()
+    s.pending_select_name = .None
+    s.filter_query = pin.filter.clone()
+    s.filter_input = pin.filter.clone()
+    s.table = tui.kit.TableState.new()
+    s.clear_detail_state()
+    s.view_mode = ViewMode.Table
+    s.overlay = OverlayMode.None
+    s.apply_initial_view_sort()
+    s.reload_current()
+    s.set_toast(tui.kit.ToastKind.Ok, "★ Pin #$slot_1_based: ${pin.name}")
+}
+
+/// Captures an in-memory `SnapshotBookmark` baseline for the active resource/namespace view (`B` / `:bookmark`).
+pub fn AppState.capture_snapshot_bookmark(mut s: AppState, label: str) {
+    if s.active_kind.api_resource.plural == "secrets" {
+        s.set_toast(tui.kit.ToastKind.Warn, "Secrets cannot be bookmarked")
+        return
+    }
+    let eff_label = if label.trim().is_empty() { "baseline" } else { label.trim().clone() }
+    let .Some(snap) = capture_memory_snapshot(s) else {
+        s.set_toast(tui.kit.ToastKind.Warn, "Nothing to bookmark in current view")
+        return
+    }
+    let key = resource_cache_key(s.active_kind.api_resource.plural, s.active_namespace)
+    s.snapshot_bookmarks.insert(key, SnapshotBookmark {
+        label: eff_label.clone(),
+        captured_at_secs: s.now_secs,
+        snapshot: snap,
+    })
+    s.set_toast(tui.kit.ToastKind.Ok, "📌 Bookmarked ${s.all_rows.len()} ${s.active_kind.api_resource.plural} ($eff_label)")
+}
+
+/// Computes a time-travel diff against the bookmarked baseline for the current view (`D` / `:diff`).
+pub fn AppState.open_snapshot_diff(mut s: AppState) {
+    let key = resource_cache_key(s.active_kind.api_resource.plural, s.active_namespace)
+    let .Some(baseline) = s.snapshot_bookmarks.get_cloned(key) else {
+        s.set_toast(tui.kit.ToastKind.Info, "No baseline bookmark for this view — press 'B' or :bookmark first")
+        return
+    }
+    let current = capture_memory_snapshot(s) ?? DiskSnapshot {
+        plural: s.active_kind.api_resource.plural.clone(),
+        ns: s.active_namespace.clone(),
+        server_version: s.server_version.clone(),
+        namespaces: s.namespaces.clone(),
+        col_titles: baseline.snapshot.col_titles.clone(),
+        rows: [],
+    }
+    let report = compute_snapshot_diff(baseline, current)
+    s.diff_report = .Some(report)
+    s.diff_cursor = 0
+    s.view_mode = ViewMode.Diff
+}
+
+/// Switches the active resource kind and reloads.
+pub fn AppState.switch_kind(mut s: AppState, kind: ResourceKind, record_history: bool = true) {
+    if record_history
+        && (kind.api_resource.plural != s.active_kind.api_resource.plural
+            || kind.api_resource.group != s.active_kind.api_resource.group)
+    {
+        s.nav_history.push(s.current_nav_location())
+    }
+    if record_history {
+        s.pending_select_name = .None
+    }
+    s.active_kind = kind.clone()
+    s.selected_uids = Set.new()
+    s.filter_query = ""
+    s.filter_input = ""
+    s.table = tui.kit.TableState.new()
+    s.clear_detail_state()
+    s.view_mode = ViewMode.Table
+    s.overlay = OverlayMode.None
+    s.apply_initial_view_sort()
+    s.reload_current()
+}
+
+/// Switches the active namespace (`.None` = all namespaces) and reloads.
+pub fn AppState.switch_namespace(mut s: AppState, ns: Option<str>, record_history: bool = true) {
+    if record_history && ns != s.active_namespace {
+        s.nav_history.push(s.current_nav_location())
+    }
+    s.active_namespace = ns.clone()
+    s.selected_uids = Set.new()
+    s.pending_select_name = .None
+    s.table = tui.kit.TableState.new()
+    s.clear_detail_state()
+    s.view_mode = ViewMode.Table
+    s.overlay = OverlayMode.None
+    let label = ns ?? "all namespaces"
+    s.set_toast(tui.kit.ToastKind.Info, "Namespace: $label")
+    s.reload_current()
+}
+
+/// Returns true when a text filter or log-level filter is active in the current detail view.
+pub fn AppState.detail_has_active_filter(s: AppState) -> bool {
+    if !s.detail_filter_query.is_empty() {
+        return true
+    }
+    if s.view_mode is ViewMode.Logs {
+        return !(s.log_level_filter is LogLevelFilter.All)
+    }
+    false
+}
+
+/// Resets detail/log search query, level filter, and match cursor.
+pub fn AppState.reset_detail_filters(mut s: AppState) {
+    s.detail_filter_query = ""
+    s.detail_filter_input = ""
+    s.log_level_filter = LogLevelFilter.All
+    s.detail_match_cursor = 0
+    s.rebuild_detail_matches()
+}
+
+/// Recomputes `s.detail_filtered_indices` from `s.detail_lines` against the active query and level filter.
+pub fn AppState.rebuild_detail_matches(mut s: AppState) {
+    let q_raw = s.detail_filter_query
+    let q = if s.detail_case_sensitive { q_raw } else { ascii_lower(q_raw) }
+    let check_level = s.view_mode is ViewMode.Logs
+    let level = s.log_level_filter
+    let out: Vec<u64> = []
+    if !q.is_empty() || (check_level && !(level is LogLevelFilter.All)) {
+        for i in 0u64..s.detail_lines.len() {
+            let line = s.detail_lines[i]
+            if check_level && !line_matches_level(line, level) {
+                continue
+            }
+            if !q.is_empty() {
+                let hay = if s.detail_case_sensitive { line } else { ascii_lower(line) }
+                if !hay.contains(q) {
+                    continue
+                }
+            }
+            out.push(i)
+        }
+    }
+    s.detail_filtered_indices = out
+    if s.detail_filtered_indices.is_empty() {
+        s.detail_match_cursor = 0
+    } else if s.detail_match_cursor >= s.detail_filtered_indices.len() {
+        s.detail_match_cursor = s.detail_filtered_indices.len() - 1
+    }
+    let vis_total = s.detail_visible_count()
+    let max_scroll = s.detail_max_scroll()
+    if vis_total == 0 {
+        s.detail_scroll = 0
+    } else if s.detail_scroll > max_scroll {
+        s.detail_scroll = max_scroll
+    }
+}
+
+/// Number of text lines that fit inside the detail panel viewport.
+pub fn AppState.detail_page_size(s: AppState) -> u64 {
+    if s.viewport_rows > 1 { s.viewport_rows - 1 } else { 1 }
+}
+
+/// Maximum valid `detail_scroll` offset so the last line stays pinned to the bottom.
+pub fn AppState.detail_max_scroll(s: AppState) -> u64 {
+    let vis_total = s.detail_visible_count()
+    let cap = s.detail_page_size()
+    if vis_total > cap { vis_total - cap } else { 0 }
+}
+
+/// Number of lines currently rendered in the detail view.
+pub fn AppState.detail_visible_count(s: AppState) -> u64 {
+    if s.view_mode is ViewMode.Diagnostics {
+        if s.incident is .Some(rep) {
+            return rep.findings.len() + rep.warning_events.len()
+        }
+        return 0u64
+    }
+    if s.detail_filter_mode && s.detail_has_active_filter() {
+        s.detail_filtered_indices.len()
+    } else {
+        s.detail_lines.len()
+    }
+}
+
+/// Jumps to the next (`forward == true`) or previous match in Find/Highlight mode, wrapping around.
+pub fn AppState.detail_jump_match(mut s: AppState, forward: bool) {
+    let n = s.detail_filtered_indices.len()
+    if n == 0 {
+        return
+    }
+    if forward {
+        s.detail_match_cursor = (s.detail_match_cursor + 1) % n
+    } else if s.detail_match_cursor == 0 {
+        s.detail_match_cursor = n - 1
+    } else {
+        s.detail_match_cursor -= 1
+    }
+    if !s.detail_filter_mode {
+        if s.view_mode is ViewMode.Logs {
+            s.log_follow = false
+        }
+        let target_line = s.detail_filtered_indices[s.detail_match_cursor]
+        let ctx = if s.viewport_rows > 6 { s.viewport_rows / 3 } else { 0 }
+        let desired = if target_line > ctx { target_line - ctx } else { 0 }
+        let max_scroll = s.detail_max_scroll()
+        s.detail_scroll = if desired > max_scroll { max_scroll } else { desired }
+    }
+}
+
+/// Scrolls `detail_scroll` to reveal the currently selected match in Find/Highlight mode.
+priv fn AppState.detail_scroll_to_current_match(mut s: AppState) {
+    if s.detail_filter_mode || s.detail_filtered_indices.is_empty() {
+        return
+    }
+    if s.view_mode is ViewMode.Logs {
+        s.log_follow = false
+    }
+    let target_line = s.detail_filtered_indices[s.detail_match_cursor]
+    let ctx = if s.viewport_rows > 6 { s.viewport_rows / 3 } else { 0 }
+    let desired = if target_line > ctx { target_line - ctx } else { 0 }
+    let max_scroll = s.detail_max_scroll()
+    s.detail_scroll = if desired > max_scroll { max_scroll } else { desired }
+}
+
+/// Opens the YAML manifest inspector (`y` / `Enter`).
+pub fn AppState.open_yaml(mut s: AppState) {
+    let .Some(obj) = s.selected_object() else { return }
+    let name = (obj.metadata.name ?? "<unnamed>").clone()
+    let ns = obj.metadata.r#namespace.clone()
+    s.detail_gen += 1
+    s.detail_title = "Manifest — ${s.active_kind.api_resource.kind}/$name"
+    s.detail_scroll = 0
+    s.secret_decoded = false
+    s.view_mode = ViewMode.Yaml
+    if !s.demo_mode && obj.data.contains("_table_summary") {
+        s.detail_object = .None
+        s.detail_lines = ["Loading full manifest for $name..."]
+        s.pending_cmds.push(BackendCmd.FetchOne {
+            api_resource: s.active_kind.api_resource.clone(),
+            r#namespace: ns,
+            name,
+            target_view: 0u8,
+            detail_gen: s.detail_gen,
+        })
+    } else {
+        s.detail_object = .Some(obj.clone())
+        s.detail_lines = format_object_manifest(obj)
+    }
+    s.reset_detail_filters()
+}
+
+/// Opens the structured Describe inspector (`d`).
+pub fn AppState.open_describe(mut s: AppState) {
+    let .Some(obj) = s.selected_object() else { return }
+    let name = (obj.metadata.name ?? "<unnamed>").clone()
+    let ns = (obj.metadata.r#namespace ?? "").clone()
+    s.detail_gen += 1
+    s.detail_title = "Describe — ${s.active_kind.api_resource.kind}/$name"
+    s.detail_scroll = 0
+    s.secret_decoded = false
+    s.view_mode = ViewMode.Describe
+    if !s.demo_mode && obj.data.contains("_table_summary") {
+        s.detail_object = .None
+        s.detail_lines = ["Loading details for $name..."]
+        let ns_opt: Option<str> = if ns.is_empty() { .None } else { .Some(ns) }
+        s.pending_cmds.push(BackendCmd.FetchOne {
+            api_resource: s.active_kind.api_resource.clone(),
+            r#namespace: ns_opt,
+            name,
+            target_view: 1u8,
+            detail_gen: s.detail_gen,
+        })
+    } else {
+        s.detail_object = .Some(obj.clone())
+        let related = filter_related_events(s.events, s.active_kind.api_resource.kind, ns, name)
+        s.detail_lines = format_object_describe(obj, related)
+    }
+    s.reset_detail_filters()
+}
+
+/// Returns true if the currently inspected detail object is a Kubernetes Secret.
+pub fn AppState.is_detail_secret(s: AppState) -> bool {
+    let .Some(obj) = s.detail_object else { return false }
+    if obj.types is .Some(tm) {
+        if tm.kind == "Secret" {
+            return true
+        }
+    }
+    s.active_kind.api_resource.plural == "secrets"
+}
+
+/// Toggles in-memory Secret base64 decoding (`x`) in Manifest/Describe views.
+pub fn AppState.toggle_secret_decode(mut s: AppState) {
+    if !(s.view_mode is ViewMode.Yaml) && !(s.view_mode is ViewMode.Describe) {
+        return
+    }
+    if !s.is_detail_secret() {
+        return
+    }
+    let .Some(obj) = s.detail_object else { return }
+    s.secret_decoded = !s.secret_decoded
+    let name = (obj.metadata.name ?? "<unnamed>").clone()
+    let ns = (obj.metadata.r#namespace ?? "").clone()
+    if s.view_mode is ViewMode.Yaml {
+        s.detail_lines = if s.secret_decoded {
+            format_secret_manifest_decoded(obj)
+        } else {
+            format_object_manifest(obj)
+        }
+    } else {
+        let related = filter_related_events(s.events, "Secret", ns, name)
+        s.detail_lines = if s.secret_decoded {
+            format_secret_describe_decoded(obj, related)
+        } else {
+            format_object_describe(obj, related)
+        }
+    }
+    s.rebuild_detail_matches()
+    if s.secret_decoded {
+        s.set_toast(tui.kit.ToastKind.Warn, "🔓 Secret decoded in-memory only")
+    } else {
+        s.set_toast(tui.kit.ToastKind.Info, "🔒 Secret re-encoded")
+    }
+}
+
+/// Resolves the `(namespace, name)` of the currently active/selected resource across views.
+pub fn AppState.active_resource_ns_name(s: AppState) -> Option<(str, str)> {
+    match s.view_mode {
+        ViewMode.Logs => {
+            if !s.log_pod_name.is_empty() {
+                return .Some((s.log_pod_namespace.clone(), s.log_pod_name.clone()))
+            }
+        },
+        ViewMode.Yaml | ViewMode.Describe => {
+            if s.detail_object is .Some(obj) {
+                let ns = (obj.metadata.r#namespace ?? "").clone()
+                let name = (obj.metadata.name ?? "").clone()
+                if !name.is_empty() {
+                    return .Some((ns, name))
+                }
+            }
+        },
+        ViewMode.Diagnostics => {
+            if s.incident is .Some(rep) {
+                if !rep.target_name.is_empty() {
+                    return .Some((rep.target_namespace.clone(), rep.target_name.clone()))
+                }
+            }
+        },
+        ViewMode.Relations => {
+            if s.relations is .Some(rels) {
+                if !rels.target_name.is_empty() {
+                    return .Some((rels.target_namespace.clone(), rels.target_name.clone()))
+                }
+            }
+        },
+        ViewMode.Rollout => {
+            if s.rollout is .Some(hist) {
+                if !hist.target_name.is_empty() {
+                    return .Some((hist.target_namespace.clone(), hist.target_name.clone()))
+                }
+            }
+        },
+        _ => {},
+    }
+    if s.selected_row() is .Some(r) {
+        .Some((r.r#namespace.clone(), r.name.clone()))
+    } else {
+        .None
+    }
+}
+
+/// Copies the active resource reference (`ns/name` or `name`) to the pending clipboard (`C`).
+pub fn AppState.copy_active_ref(mut s: AppState) {
+    let .Some((ns, name)) = s.active_resource_ns_name() else { return }
+    if name.is_empty() {
+        return
+    }
+    let ref_str = format_resource_ref(ns, name)
+    s.pending_clipboard = .Some(ref_str.clone())
+    s.set_toast(tui.kit.ToastKind.Ok, "Copied: $ref_str")
+}
+
+/// Copies the equivalent `kubectl` command for the active resource & view mode (`K`).
+pub fn AppState.copy_active_kubectl(mut s: AppState) {
+    let .Some((ns, name)) = s.active_resource_ns_name() else { return }
+    if name.is_empty() {
+        return
+    }
+    let cmd_str = format_kubectl_command(s.active_kind, ns, name, s.view_mode, s.context_name)
+    s.pending_clipboard = .Some(cmd_str.clone())
+    s.set_toast(tui.kit.ToastKind.Ok, "Copied: $cmd_str")
+}
+
+/// Stores raw log lines, applies JSON pretty-printing when enabled, and rebuilds detail filter matches.
+pub fn AppState.apply_log_lines(mut s: AppState, raw_lines: Vec<str>) {
+    s.log_raw_lines = raw_lines.clone()
+    if s.log_json_pretty {
+        let formatted: Vec<str> = Vec.with_capacity(raw_lines.len())
+        for i in 0u64..raw_lines.len() {
+            formatted.push(format_json_log_line(raw_lines[i]))
+        }
+        s.detail_lines = formatted
+    } else {
+        s.detail_lines = raw_lines.clone()
+    }
+    s.rebuild_detail_matches()
+}
+
+/// Gathers cached or demo objects for a specific plural (e.g. `"pods"` or `"replicasets"`).
+priv fn AppState.gather_cached_plural(s: AppState, plural: str, ns: str) -> Vec<kube.DynamicObject> {
+    if s.demo_mode {
+        if s.demo is .Some(d) {
+            return d.list(plural, .None)
+        }
+        return []
+    }
+    if s.cache.get_cloned("$plural|*") is .Some(objs) {
+        return objs
+    }
+    if !ns.is_empty() {
+        if s.cache.get_cloned("$plural|$ns") is .Some(objs) {
+            return objs
+        }
+    }
+    if s.table_cache.get_cloned("$plural|*") is .Some(tbl) {
+        return tbl.objects
+    }
+    if !ns.is_empty() {
+        if s.table_cache.get_cloned("$plural|$ns") is .Some(tbl) {
+            return tbl.objects
+        }
+    }
+    if s.active_kind.api_resource.plural == plural {
+        return s.objects.clone()
+    }
+    []
+}
+
+/// Re-fetches logs for the currently open Pod or multi-pod workload using current container/previous settings.
+pub fn AppState.refetch_active_logs(mut s: AppState) {
+    if !s.log_workload_pods.is_empty() {
+        if s.demo_mode {
+            if s.demo is .Some(d) {
+                let limit = if s.log_workload_pods.len() > 8u64 { 8u64 } else { s.log_workload_pods.len() }
+                let streams: Vec<(str, Vec<str>)> = []
+                for i in 0u64..limit {
+                    let (pns, pname) = s.log_workload_pods[i]
+                    let raw = d.get_logs(pns, pname)
+                    let eff_lines: Vec<str> = if s.log_previous {
+                        let prefixed: Vec<str> = Vec.with_capacity(raw.len())
+                        for li in 0u64..raw.len() {
+                            prefixed.push("[previous] ${raw[li]}")
+                        }
+                        prefixed
+                    } else {
+                        raw
+                    }
+                    streams.push((pname.clone(), eff_lines))
+                }
+                let merged = merge_pod_log_streams(streams)
+                s.apply_log_lines(merged)
+            }
+        } else {
+            s.pending_cmds.push(BackendCmd.FetchWorkloadLogs {
+                pods: s.log_workload_pods.clone(),
+                tail_lines: 200,
+                previous: s.log_previous,
+                title: "${s.active_kind.api_resource.kind}/${s.log_pod_name}",
+                detail_gen: s.detail_gen,
+            })
+        }
+        return
+    }
+
+    if !s.demo_mode {
+        if s.log_workload_auto is .Some((ar, wns, wname)) {
+            s.pending_cmds.push(BackendCmd.FetchWorkloadLogsAuto {
+                api_resource: ar.clone(),
+                r#namespace: wns.clone(),
+                name: wname.clone(),
+                tail_lines: 200,
+                previous: s.log_previous,
+                title: "${ar.kind}/$wname",
+                detail_gen: s.detail_gen,
+            })
+            return
+        }
+    }
+
+    if s.log_pod_name.is_empty() {
+        return
+    }
+    let cont_opt: Option<str> = if !s.log_containers.is_empty() && s.log_container_idx < s.log_containers.len() {
+        .Some(s.log_containers[s.log_container_idx].clone())
+    } else {
+        .None
+    }
+    if s.demo_mode {
+        if s.demo is .Some(d) {
+            let raw = d.get_logs(s.log_pod_namespace, s.log_pod_name)
+            let eff_lines: Vec<str> = if s.log_previous {
+                let prefixed: Vec<str> = Vec.with_capacity(raw.len())
+                for li in 0u64..raw.len() {
+                    prefixed.push("[previous] ${raw[li]}")
+                }
+                prefixed
+            } else {
+                raw
+            }
+            s.apply_log_lines(eff_lines)
+        }
+    } else {
+        s.pending_cmds.push(BackendCmd.FetchLogs {
+            r#namespace: s.log_pod_namespace.clone(),
+            pod_name: s.log_pod_name.clone(),
+            tail_lines: 200,
+            container: cont_opt,
+            previous: s.log_previous,
+            detail_gen: s.detail_gen,
+        })
+    }
+}
+
+/// Opens Pod or multi-pod Workload Logs (`l`).
+pub fn AppState.open_logs(mut s: AppState) {
+    if !kind_supports_workload_logs(s.active_kind) {
+        s.set_toast(tui.kit.ToastKind.Warn, "Logs are available for Pods, Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs, and Services")
+        return
+    }
+    let .Some(obj) = s.selected_object() else { return }
+    let name = (obj.metadata.name ?? "<unnamed>").clone()
+    let ns = (obj.metadata.r#namespace ?? "default").clone()
+    s.detail_gen += 1
+    s.log_previous = false
+    s.log_follow = true
+    s.log_last_poll_ns = 0u64
+    s.log_workload_auto = .None
+    s.detail_scroll = 0
+
+    if s.active_kind.supports_logs() {
+        s.log_containers = extract_pod_containers(obj)
+        s.log_container_idx = 0
+        s.log_workload_pods = []
+        s.detail_title = "Logs — $ns/$name"
+        s.log_pod_namespace = ns.clone()
+        s.log_pod_name = name.clone()
+        s.view_mode = ViewMode.Logs
+        if s.demo_mode {
+            if s.demo is .Some(d) {
+                s.apply_log_lines(d.get_logs(ns, name))
+            }
+        } else {
+            let cont_opt: Option<str> = if !s.log_containers.is_empty() {
+                .Some(s.log_containers[0].clone())
+            } else {
+                .None
+            }
+            s.log_raw_lines = []
+            s.detail_lines = ["Loading logs for $ns/$name..."]
+            s.pending_cmds.push(BackendCmd.FetchLogs {
+                r#namespace: ns,
+                pod_name: name,
+                tail_lines: 200,
+                container: cont_opt,
+                previous: false,
+                detail_gen: s.detail_gen,
+            })
+        }
+    } else {
+        let all_pods = s.gather_cached_plural("pods", ns)
+        let matched = resolve_workload_pods(obj, all_pods)
+        if matched.is_empty() {
+            if !s.demo_mode {
+                s.log_containers = []
+                s.log_container_idx = 0
+                s.log_workload_pods = []
+                s.log_workload_auto = .Some((s.active_kind.api_resource.clone(), ns.clone(), name.clone()))
+                s.log_pod_namespace = ns.clone()
+                s.log_pod_name = name.clone()
+                s.detail_title = "Logs — ${s.active_kind.api_resource.kind}/$name"
+                s.view_mode = ViewMode.Logs
+                s.log_raw_lines = []
+                s.detail_lines = ["Loading workload logs for $name..."]
+                s.pending_cmds.push(BackendCmd.FetchWorkloadLogsAuto {
+                    api_resource: s.active_kind.api_resource.clone(),
+                    r#namespace: ns,
+                    name: name.clone(),
+                    tail_lines: 200,
+                    previous: false,
+                    title: "${s.active_kind.api_resource.kind}/$name",
+                    detail_gen: s.detail_gen,
+                })
+                s.reset_detail_filters()
+                s.detail_scroll = s.detail_max_scroll()
+                return
+            }
+            s.set_toast(tui.kit.ToastKind.Warn, "No matching pods found for $name")
+            return
+        }
+        s.log_containers = []
+        s.log_container_idx = 0
+        s.log_workload_pods = matched.clone()
+        s.log_pod_namespace = ns.clone()
+        s.log_pod_name = name.clone()
+        s.detail_title = "Logs — ${s.active_kind.api_resource.kind}/$name (${matched.len()} pods)"
+        s.view_mode = ViewMode.Logs
+        if s.demo_mode {
+            if s.demo is .Some(d) {
+                let limit = if matched.len() > 8u64 { 8u64 } else { matched.len() }
+                let streams: Vec<(str, Vec<str>)> = []
+                for i in 0u64..limit {
+                    let (pns, pname) = matched[i]
+                    streams.push((pname.clone(), d.get_logs(pns, pname)))
+                }
+                let merged = merge_pod_log_streams(streams)
+                s.apply_log_lines(merged)
+            }
+        } else {
+            s.log_raw_lines = []
+            s.detail_lines = ["Loading logs for ${matched.len()} pod(s) of $name..."]
+            s.pending_cmds.push(BackendCmd.FetchWorkloadLogs {
+                pods: matched,
+                tail_lines: 200,
+                previous: false,
+                title: "${s.active_kind.api_resource.kind}/$name",
+                detail_gen: s.detail_gen,
+            })
+        }
+    }
+    s.reset_detail_filters()
+    s.detail_scroll = s.detail_max_scroll()
+}
+
+/// Triggers a Kubernetes `rollout restart` (`o` / `:restart`) on a Deployment, StatefulSet, or DaemonSet.
+pub fn AppState.trigger_rollout_restart(mut s: AppState) {
+    if s.read_only {
+        s.set_toast(tui.kit.ToastKind.Warn, "Read-only mode: rollout restart blocked")
+        return
+    }
+    if !kind_supports_rollout_restart(s.active_kind) {
+        s.set_toast(tui.kit.ToastKind.Info, "Rollout restart applies to Deployment, StatefulSet, DaemonSet")
+        return
+    }
+    let (ns, name): (str, str) = if (s.view_mode is ViewMode.Rollout) && (s.rollout is .Some(hist)) {
+        (hist.target_namespace.clone(), hist.target_name.clone())
+    } else if s.selected_object() is .Some(obj) {
+        ((obj.metadata.r#namespace ?? "default").clone(), (obj.metadata.name ?? "").clone())
+    } else {
+        return
+    }
+    if name.is_empty() {
+        return
+    }
+    let restarted_at = "${s.now_secs}"
+    if s.demo_mode {
+        if std.mem.replace(mut s.demo, .None) is .Some(d) {
+            let next_d = d
+            let _ = next_d.rollout_restart(s.active_kind.api_resource.plural, ns, name, restarted_at)
+            s.demo = .Some(next_d)
+        }
+        s.set_toast(tui.kit.ToastKind.Ok, "Triggered rollout restart for $name (demo)")
+        s.reload_current()
+    } else {
+        let ns_opt: Option<str> = if ns.is_empty() { .None } else { .Some(ns) }
+        s.pending_cmds.push(BackendCmd.RolloutRestart {
+            api_resource: s.active_kind.api_resource.clone(),
+            r#namespace: ns_opt,
+            name,
+            restarted_at,
+        })
+    }
+}
+
+/// Opens the Deployment Rollout History inspector (`O` / `:rollout`).
+pub fn AppState.open_rollout_history(mut s: AppState) {
+    if s.active_kind.api_resource.group != "apps" || s.active_kind.api_resource.kind != "Deployment" {
+        s.set_toast(tui.kit.ToastKind.Info, "Rollout history is available for Deployments")
+        return
+    }
+    let .Some(obj) = s.selected_object() else { return }
+    let name = (obj.metadata.name ?? "").clone()
+    let ns = (obj.metadata.r#namespace ?? "").clone()
+    s.detail_gen += 1
+    s.rollout_cursor = 0
+    s.view_mode = ViewMode.Rollout
+    if !s.demo_mode {
+        s.rollout = .None
+        s.loading = true
+        let ns_opt: Option<str> = if ns.is_empty() { .None } else { .Some(ns) }
+        s.pending_cmds.push(BackendCmd.FetchRollout {
+            api_resource: s.active_kind.api_resource.clone(),
+            r#namespace: ns_opt,
+            name,
+            detail_gen: s.detail_gen,
+        })
+    } else {
+        let replicasets = s.gather_cached_plural("replicasets", ns)
+        let hist = compute_rollout_history(obj, replicasets, s.now_secs)
+        s.rollout = .Some(hist)
+    }
+}
+
+/// Opens sofka-style Deterministic Incident Diagnostics (`X`).
+pub fn AppState.open_diagnostics(mut s: AppState) {
+    let .Some(obj) = s.selected_object() else { return }
+    let name = (obj.metadata.name ?? "<unnamed>").clone()
+    let ns = obj.metadata.r#namespace.clone()
+    s.detail_gen += 1
+    s.detail_title = "Incident Diagnostics — ${s.active_kind.api_resource.kind}/$name"
+    s.detail_scroll = 0
+    s.view_mode = ViewMode.Diagnostics
+    if !s.demo_mode && obj.data.contains("_table_summary") {
+        s.incident = .None
+        s.pending_cmds.push(BackendCmd.FetchOne {
+            api_resource: s.active_kind.api_resource.clone(),
+            r#namespace: ns,
+            name,
+            target_view: 2u8,
+            detail_gen: s.detail_gen,
+        })
+    } else {
+        let report = diagnose_object(s.active_kind, obj, s.events)
+        s.incident = .Some(report)
+    }
+}
+
+/// Gathers all known cluster objects (from demo dataset or live caches) for relation discovery.
+pub fn AppState.gather_relation_pool(s: AppState) -> Vec<kube.DynamicObject> {
+    let pool: Vec<kube.DynamicObject> = []
+    if s.demo_mode {
+        if s.demo is .Some(d) {
+            let keys = d.objects.keys_view()
+            for ki in 0u64..keys.len() {
+                if d.objects.get_cloned(keys[ki]) is .Some(objs) {
+                    for oi in 0u64..objs.len() {
+                        pool.push(objs[oi].clone())
+                    }
+                }
+            }
+        }
+        return pool
+    }
+    for i in 0u64..s.objects.len() {
+        pool.push(s.objects[i].clone())
+    }
+    let ckeys = s.cache.keys_view()
+    for ki in 0u64..ckeys.len() {
+        if s.cache.get_cloned(ckeys[ki]) is .Some(objs) {
+            for oi in 0u64..objs.len() {
+                pool.push(objs[oi].clone())
+            }
+        }
+    }
+    let tkeys = s.table_cache.keys_view()
+    for ki in 0u64..tkeys.len() {
+        if s.table_cache.get_cloned(tkeys[ki]) is .Some(tbl) {
+            for oi in 0u64..tbl.objects.len() {
+                pool.push(tbl.objects[oi].clone())
+            }
+        }
+    }
+    pool
+}
+
+/// Opens the interactive Resource Relations graph (`R`).
+pub fn AppState.open_relations(mut s: AppState) {
+    let .Some(obj) = s.selected_object() else { return }
+    let name = (obj.metadata.name ?? "<unnamed>").clone()
+    let ns = obj.metadata.r#namespace.clone()
+    s.detail_gen += 1
+    s.detail_title = "Relations — ${s.active_kind.api_resource.kind}/$name"
+    s.detail_scroll = 0
+    s.relations_cursor = 0
+    s.view_mode = ViewMode.Relations
+    if !s.demo_mode && obj.data.contains("_table_summary") {
+        s.relations = .None
+        s.pending_cmds.push(BackendCmd.FetchOne {
+            api_resource: s.active_kind.api_resource.clone(),
+            r#namespace: ns,
+            name,
+            target_view: 3u8,
+            detail_gen: s.detail_gen,
+        })
+    } else {
+        let pool = s.gather_relation_pool()
+        let rels = compute_relations(s.catalog, s.active_kind, obj, pool, s.events)
+        s.relations = .Some(rels)
+    }
+}
+
+/// Navigates from the Relations view directly to the highlighted related resource (`Enter`).
+pub fn AppState.jump_to_selected_relation(mut s: AppState) {
+    let .Some(rels) = s.relations else { return }
+    if rels.items.is_empty() || s.relations_cursor >= rels.items.len() {
+        return
+    }
+    let item = rels.items[s.relations_cursor].clone()
+    let target_kind_opt: Option<ResourceKind> = if resolve_resource(s.catalog, item.plural) is .Some(rk) {
+        .Some(rk)
+    } else {
+        resolve_resource(s.catalog, item.kind)
+    }
+    let .Some(target_kind) = target_kind_opt else {
+        s.set_toast(tui.kit.ToastKind.Warn, "Resource kind '${item.kind}' is not in catalog")
+        return
+    }
+    s.nav_history.push(s.current_nav_location())
+    // Adjust active namespace if the target lives in another namespace
+    if target_kind.is_namespaced() && !item.r#namespace.is_empty() {
+        if s.active_namespace is .Some(cur_ns) {
+            if cur_ns != item.r#namespace {
+                s.active_namespace = .Some(item.r#namespace.clone())
+            }
+        }
+    }
+    s.pending_select_name = .Some((item.r#namespace.clone(), item.name.clone()))
+    s.switch_kind(target_kind, false)
+    let loc = if item.r#namespace.is_empty() { item.name.clone() } else { "${item.r#namespace}/${item.name}" }
+    s.set_toast(tui.kit.ToastKind.Info, "Jumped to ${item.kind} $loc")
+}
+
+priv fn triage_push_unique(
+    mut objects_by_plural: Map<str, Vec<kube.DynamicObject>>,
+    mut seen: Set<str>,
+    plural: str,
+    objs: Vec<kube.DynamicObject>,
+) {
+    let bucket = objects_by_plural.get_cloned(plural) ?? []
+    for oi in 0u64..objs.len() {
+        let obj = objs[oi]
+        let uid = obj.metadata.uid ?? ""
+        let key = if !uid.is_empty() {
+            "$plural|$uid"
+        } else {
+            let ons = obj.metadata.r#namespace ?? ""
+            let onm = obj.metadata.name ?? ""
+            "$plural|$ons/$onm"
+        }
+        if !seen.contains(key) {
+            let _ = seen.insert(key)
+            bucket.push(obj.clone())
+        }
+    }
+    if !bucket.is_empty() {
+        objects_by_plural.insert(plural.clone(), bucket)
+    }
+}
+
+priv fn triage_cache_key_matches_ns(ck: str, active_ns: Option<str>) -> (str, bool) {
+    let parts = ck.split("|")
+    let plural = if !parts.is_empty() { parts[0].clone() } else { ck.clone() }
+    let ns_part = if parts.len() >= 2 { parts[1] } else { "*" }
+    let ok = match active_ns {
+        .None => true,
+        .Some(ans) => ns_part == "*" || ns_part == ans,
+    }
+    (plural, ok)
+}
+
+/// Scans cached or demo cluster resources and opens the Cluster-Wide Triage View (`!` / `:triage`).
+pub fn open_triage(mut s: AppState) {
+    let objects_by_plural: Map<str, Vec<kube.DynamicObject>> = Map.new()
+    if s.demo_mode {
+        if s.demo is .Some(d) {
+            let active_ns = s.active_namespace
+            for i in 0u64..s.catalog.len() {
+                let rk = s.catalog[i]
+                let plural = rk.api_resource.plural.clone()
+                let ns_filter: Option<str> = if rk.is_namespaced() {
+                    active_ns
+                } else {
+                    .None
+                }
+                let objs = d.list(plural, ns_filter)
+                if !objs.is_empty() {
+                    objects_by_plural.insert(plural, objs)
+                }
+            }
+        }
+    } else {
+        let seen: Set<str> = Set.new()
+        let cur_plural = s.active_kind.api_resource.plural.clone()
+        if !s.objects.is_empty() {
+            triage_push_unique(mut objects_by_plural, mut seen, cur_plural, s.objects)
+        }
+        let ckeys = s.cache.keys_view()
+        for ki in 0u64..ckeys.len() {
+            let ck = ckeys[ki]
+            let (plural, ns_ok) = triage_cache_key_matches_ns(ck, s.active_namespace)
+            if !ns_ok { continue }
+            if s.cache.get_view(ck) is .Some(objs) {
+                triage_push_unique(mut objects_by_plural, mut seen, plural, objs)
+            }
+        }
+        let tkeys = s.table_cache.keys_view()
+        for ki in 0u64..tkeys.len() {
+            let ck = tkeys[ki]
+            let (plural, ns_ok) = triage_cache_key_matches_ns(ck, s.active_namespace)
+            if !ns_ok { continue }
+            if s.table_cache.get_view(ck) is .Some(tbl) {
+                triage_push_unique(mut objects_by_plural, mut seen, plural, tbl.objects)
+            }
+        }
+    }
+    let report = build_triage_report(s.catalog, objects_by_plural, s.events, s.active_namespace, s.now_secs)
+    s.triage = .Some(report)
+    s.triage_cursor = 0
+    s.view_mode = ViewMode.Triage
+}
+
+/// Jumps from the selected `TriageItem` to its resource in Table (or directly into Diagnostics).
+pub fn AppState.jump_to_selected_triage(mut s: AppState, open_diag: bool) {
+    let .Some(rep) = s.triage else { return }
+    if rep.items.is_empty() || s.triage_cursor >= rep.items.len() {
+        return
+    }
+    let item = rep.items[s.triage_cursor].clone()
+    let target_kind_opt: Option<ResourceKind> = if resolve_resource(s.catalog, item.plural) is .Some(rk) {
+        .Some(rk)
+    } else {
+        resolve_resource(s.catalog, item.kind)
+    }
+    let .Some(target_kind) = target_kind_opt else {
+        s.set_toast(tui.kit.ToastKind.Warn, "Resource kind '${item.kind}' is not in catalog")
+        return
+    }
+    s.nav_history.push(s.current_nav_location())
+    if target_kind.is_namespaced() && !item.r#namespace.is_empty() {
+        if s.active_namespace is .Some(cur_ns) {
+            if cur_ns != item.r#namespace {
+                s.active_namespace = .Some(item.r#namespace.clone())
+            }
+        }
+    }
+    s.pending_select_name = .Some((item.r#namespace.clone(), item.name.clone()))
+    s.switch_kind(target_kind, false)
+    if open_diag {
+        let sel_matches = if s.selected_row() is .Some(r) {
+            r.name == item.name
+        } else {
+            false
+        }
+        if sel_matches && s.selected_object().is_some() {
+            s.open_diagnostics()
+        } else if !s.demo_mode {
+            s.detail_gen += 1
+            s.detail_title = "Incident Diagnostics — ${target_kind.api_resource.kind}/${item.name}"
+            s.detail_scroll = 0
+            s.incident = .None
+            s.view_mode = ViewMode.Diagnostics
+            let ns_opt: Option<str> = if item.r#namespace.is_empty() { .None } else { .Some(item.r#namespace.clone()) }
+            s.pending_cmds.push(BackendCmd.FetchOne {
+                api_resource: target_kind.api_resource.clone(),
+                r#namespace: ns_opt,
+                name: item.name.clone(),
+                target_view: 2u8,
+                detail_gen: s.detail_gen,
+            })
+        }
+    } else {
+        let loc = format_resource_ref(item.r#namespace, item.name)
+        s.set_toast(tui.kit.ToastKind.Info, "Jumped to ${item.kind} $loc")
+    }
+}
+
+/// Triggers native GitOps suspend/resume toggle (`t`).
+pub fn AppState.trigger_gitops_toggle(mut s: AppState) {
+    if !s.active_kind.is_gitops() {
+        s.set_toast(tui.kit.ToastKind.Info, "GitOps toggle ('t') applies to Flux/Argo resources")
+        return
+    }
+    if s.read_only {
+        s.set_toast(tui.kit.ToastKind.Danger, "Blocked: [read-only] mode forbids GitOps mutations")
+        return
+    }
+    let .Some(obj) = s.selected_object() else { return }
+    let name = (obj.metadata.name ?? "").clone()
+    let ns = (obj.metadata.r#namespace ?? "default").clone()
+    if s.demo_mode {
+        if std.mem.replace(mut s.demo, .None) is .Some(d) {
+            let next_d = d
+            let res = next_d.toggle_suspend(s.active_kind.api_resource.plural, ns, name)
+            s.demo = .Some(next_d)
+            if res is .Some(st) {
+                let verb = if st { "Suspended" } else { "Resumed" }
+                s.set_toast(tui.kit.ToastKind.Ok, "$verb $name")
+                s.reload_current()
+            }
+        }
+    } else {
+        s.pending_cmds.push(BackendCmd.ToggleSuspendAuto {
+            api_resource: s.active_kind.api_resource.clone(),
+            r#namespace: .Some(ns),
+            name,
+            is_argo: s.active_kind.api_resource.group == "argoproj.io",
+        })
+    }
+}
+
+/// Triggers Flux force reconciliation (`a` / `:reconcile`; `A` / `:reconcile-source` also reconciles upstream sourceRef).
+pub fn AppState.trigger_flux_reconcile(mut s: AppState, with_source: bool = false) {
+    if !s.active_kind.is_flux() {
+        s.set_toast(tui.kit.ToastKind.Info, "Reconcile ('a') applies to Flux CD resources")
+        return
+    }
+    if s.read_only {
+        s.set_toast(tui.kit.ToastKind.Danger, "Blocked: [read-only] mode forbids Flux reconciliation")
+        return
+    }
+    let targets = s.delete_targets()
+    if targets.is_empty() {
+        return
+    }
+    let req_at = "${s.now_secs}"
+    if s.demo_mode {
+        if std.mem.replace(mut s.demo, .None) is .Some(d) {
+            let next_d = d
+            for i in 0u64..targets.len() {
+                let (ns, name) = targets[i]
+                let _ = next_d.reconcile(s.active_kind.api_resource.plural, ns, name, req_at)
+            }
+            s.demo = .Some(next_d)
+        }
+        let suffix = if with_source { " (+ source)" } else { "" }
+        let msg = if targets.len() == 1 {
+            let (_, name) = targets[0]
+            "Reconciliation requested for $name$suffix"
+        } else {
+            "Reconciliation requested for ${targets.len()} resource(s)$suffix"
+        }
+        s.set_toast(tui.kit.ToastKind.Ok, msg)
+        s.reload_current()
+    } else {
+        for i in 0u64..targets.len() {
+            let (ns, name) = targets[i]
+            s.pending_cmds.push(BackendCmd.Reconcile {
+                api_resource: s.active_kind.api_resource.clone(),
+                r#namespace: .Some(ns.clone()),
+                name: name.clone(),
+                requested_at: req_at.clone(),
+                with_source,
+            })
+        }
+        let suffix = if with_source { " (+ source)" } else { "" }
+        s.set_toast(tui.kit.ToastKind.Info, "Requested reconcile for ${targets.len()} resource(s)$suffix")
+    }
+}
+
+/// Scales the selected workload by `delta` (`+` / `-`).
+pub fn AppState.trigger_scale(mut s: AppState, delta: i64) {
+    if !s.active_kind.supports_scale() {
+        s.set_toast(tui.kit.ToastKind.Info, "Scaling ('+'/'-') applies to Deployments/StatefulSets/ReplicaSets")
+        return
+    }
+    if s.read_only {
+        s.set_toast(tui.kit.ToastKind.Danger, "Blocked: [read-only] mode forbids scaling")
+        return
+    }
+    let .Some(obj) = s.selected_object() else { return }
+    let name = (obj.metadata.name ?? "").clone()
+    let ns = (obj.metadata.r#namespace ?? "default").clone()
+    if s.demo_mode {
+        if std.mem.replace(mut s.demo, .None) is .Some(d) {
+            let next_d = d
+            let res = next_d.scale(s.active_kind.api_resource.plural, ns, name, delta)
+            s.demo = .Some(next_d)
+            if res is .Some(nr) {
+                s.set_toast(tui.kit.ToastKind.Ok, "Scaled $name to $nr replica(s)")
+                s.reload_current()
+            }
+        }
+    } else {
+        s.pending_cmds.push(BackendCmd.ScaleDelta {
+            api_resource: s.active_kind.api_resource.clone(),
+            r#namespace: .Some(ns),
+            name,
+            delta,
+        })
+    }
+}
+
+/// Returns `(namespace, name)` targets for bulk or single-row delete.
+pub fn AppState.delete_targets(s: AppState) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if s.selected_uids.len() > 0 {
+        for i in 0u64..s.rows.len() {
+            let r = s.rows[i]
+            if s.selected_uids.contains(r.uid) {
+                out.push((r.r#namespace.clone(), r.name.clone()))
+            }
+        }
+    } else if s.selected_row() is .Some(r) {
+        out.push((r.r#namespace, r.name))
+    }
+    out
+}
+
+/// Opens delete confirmation modal (blocked in `--readonly` mode!).
+pub fn AppState.request_delete(mut s: AppState) {
+    if s.read_only {
+        s.set_toast(tui.kit.ToastKind.Danger, "Blocked: [read-only] mode forbids delete")
+        return
+    }
+    if s.delete_targets().is_empty() {
+        return
+    }
+    s.overlay = OverlayMode.ConfirmDelete
+}
+
+/// Executes confirmed deletion of selected resource(s).
+pub fn AppState.execute_delete(mut s: AppState) {
+    s.overlay = OverlayMode.None
+    if s.read_only {
+        s.set_toast(tui.kit.ToastKind.Danger, "Blocked: [read-only] mode forbids delete")
+        return
+    }
+    let targets = s.delete_targets()
+    if targets.is_empty() {
+        return
+    }
+    if s.demo_mode {
+        if std.mem.replace(mut s.demo, .None) is .Some(d) {
+            let next_d = d
+            let count = 0u64
+            for i in 0u64..targets.len() {
+                let (ns, name) = targets[i]
+                if next_d.delete(s.active_kind.api_resource.plural, ns, name) {
+                    count += 1
+                }
+            }
+            s.demo = .Some(next_d)
+            s.selected_uids = Set.new()
+            s.set_toast(tui.kit.ToastKind.Ok, "Deleted $count ${s.active_kind.api_resource.kind}(s)")
+            s.reload_current()
+        }
+    } else {
+        for i in 0u64..targets.len() {
+            let (ns, name) = targets[i]
+            let ns_opt: Option<str> = if ns.is_empty() { .None } else { .Some(ns.clone()) }
+            s.pending_cmds.push(BackendCmd.Delete {
+                api_resource: s.active_kind.api_resource.clone(),
+                r#namespace: ns_opt,
+                name: name.clone(),
+            })
+        }
+        s.selected_uids = Set.new()
+    }
+}
+
+priv fn split_ws_tokens(s: str) -> Vec<str> {
+    let raw = s.trim().split(" ")
+    let out: Vec<str> = []
+    for i in 0u64..raw.len() {
+        let t = raw[i].trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Interactive `:col` / `:columns` command handler:
+/// - `:col add <NAME> <PATH> [type] [format] [--wide]`
+/// - `:col remove|del <NAME>`
+/// - `:col replace on|off`
+/// - `:col sort <COL[:asc|:desc]>`
+/// - `:col reset|clear`
+pub fn AppState.run_col_command(mut s: AppState, raw_args: str) {
+    let toks = split_ws_tokens(raw_args)
+    if toks.is_empty() {
+        s.set_toast(
+            tui.kit.ToastKind.Info,
+            "Usage: :col add NAME PATH [text|number|quantity|time|condition|status] [format] [--wide] | remove NAME | replace on/off | sort COL[:desc] | reset",
+        )
+        return
+    }
+    let sub = ascii_lower(toks[0])
+    let vkey = canonical_view_key(s.active_kind)
+
+    if sub == "reset" || sub == "clear" {
+        // Remove any matching view key for the active kind
+        let keys = s.custom_views.keys_view()
+        let to_del: Vec<str> = []
+        let target_v = s.active_custom_view()
+        if target_v.is_some() {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let test_map: Map<str, CustomViewConfig> = Map.new()
+                if s.custom_views.get_cloned(k) is .Some(vc) {
+                    test_map.insert(k.clone(), vc)
+                    if resolve_custom_view(test_map, s.active_kind).is_some() {
+                        to_del.push(k.clone())
+                    }
+                }
+            }
+        }
+        for i in 0u64..to_del.len() {
+            let _ = s.custom_views.remove(to_del[i])
+        }
+        s.config_dirty = true
+        s.table.sort = .None
+        s.set_toast(tui.kit.ToastKind.Ok, "Reset custom columns for ${s.active_kind.display_name()}")
+        s.reload_current()
+        return
+    }
+
+    let cur_view = s.active_custom_view() ?? CustomViewConfig {}
+
+    if sub == "add" {
+        if toks.len() < 3 {
+            s.set_toast(tui.kit.ToastKind.Warn, "Usage: :col add NAME PATH [type] [format] [--wide]")
+            return
+        }
+        let col_name = toks[1].clone()
+        let col_path = toks[2].clone()
+        let col_type = "text"
+        let col_fmt: Option<str> = .None
+        let col_wide = false
+        let pos_idx = 0u64
+        for i in 3u64..toks.len() {
+            let t = toks[i]
+            let tl = ascii_lower(t)
+            if tl == "--wide" || tl == "wide" {
+                col_wide = true
+            } else if pos_idx == 0 {
+                col_type = tl
+                pos_idx += 1
+            } else if pos_idx == 1 {
+                col_fmt = .Some(tl)
+                pos_idx += 1
+            }
+        }
+        let new_spec = CustomColumnSpec {
+            name: col_name.clone(),
+            path: col_path,
+            r#type: col_type,
+            format: col_fmt,
+            wide: col_wide,
+        }
+        // Replace existing custom column with same name (case-insensitive) or append
+        let replaced = false
+        let cname_low = ascii_lower(col_name)
+        for i in 0u64..cur_view.columns.len() {
+            if ascii_lower(cur_view.columns[i].name) == cname_low {
+                cur_view.columns[i] = new_spec.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            cur_view.columns.push(new_spec)
+        }
+        s.custom_views.insert(vkey, cur_view)
+        s.config_dirty = true
+        s.custom_col_titles = .None
+        if col_wide && !s.wide_mode {
+            s.wide_mode = true
+        }
+        s.set_toast(tui.kit.ToastKind.Ok, "Added column '$col_name' for ${s.active_kind.display_name()}")
+        let need_full_fetch = !s.demo_mode && !s.objects.is_empty() && s.objects[0].data.contains("_table_summary")
+        if need_full_fetch {
+            s.queue_live_list(false)
+        } else {
+            s.reproject_objects()
+        }
+        return
+    }
+
+    if sub == "remove" || sub == "del" || sub == "rm" {
+        if toks.len() < 2 {
+            s.set_toast(tui.kit.ToastKind.Warn, "Usage: :col remove NAME")
+            return
+        }
+        let target_low = ascii_lower(toks[1])
+        let kept: Vec<CustomColumnSpec> = []
+        let removed = false
+        for i in 0u64..cur_view.columns.len() {
+            if ascii_lower(cur_view.columns[i].name) == target_low {
+                removed = true
+            } else {
+                kept.push(cur_view.columns[i].clone())
+            }
+        }
+        if !removed {
+            s.set_toast(tui.kit.ToastKind.Warn, "Custom column '${toks[1]}' not found")
+            return
+        }
+        cur_view.columns = kept
+        if cur_view.columns.is_empty() && !cur_view.replace && cur_view.sort.is_none() {
+            let _ = s.custom_views.remove(vkey)
+        } else {
+            s.custom_views.insert(vkey, cur_view)
+        }
+        s.config_dirty = true
+        s.set_toast(tui.kit.ToastKind.Ok, "Removed column '${toks[1]}'")
+        s.reproject_objects()
+        return
+    }
+
+    if sub == "replace" {
+        if toks.len() < 2 {
+            cur_view.replace = !cur_view.replace
+        } else {
+            let fl = ascii_lower(toks[1])
+            cur_view.replace = fl == "on" || fl == "true" || fl == "1"
+        }
+        let flag_lbl = if cur_view.replace { "replace" } else { "overlay" }
+        s.custom_views.insert(vkey, cur_view)
+        s.config_dirty = true
+        s.set_toast(tui.kit.ToastKind.Ok, "Column mode for ${s.active_kind.display_name()}: $flag_lbl")
+        s.reproject_objects()
+        return
+    }
+
+    if sub == "sort" {
+        if toks.len() < 2 {
+            cur_view.sort = .None
+            s.table.sort = .None
+            s.custom_views.insert(vkey, cur_view)
+            s.config_dirty = true
+            s.set_toast(tui.kit.ToastKind.Ok, "Cleared default sort for ${s.active_kind.display_name()}")
+            s.rebuild_rows()
+            return
+        }
+        let spec = toks[1].clone()
+        cur_view.sort = .Some(spec.clone())
+        s.custom_views.insert(vkey, cur_view)
+        s.config_dirty = true
+        s.apply_initial_view_sort()
+        s.rebuild_rows()
+        s.set_toast(tui.kit.ToastKind.Ok, "Default sort for ${s.active_kind.display_name()}: $spec")
+        return
+    }
+
+    s.set_toast(tui.kit.ToastKind.Warn, "Unknown :col subcommand '${toks[0]}' (use add, remove, replace, sort, reset)")
+}
+
+priv fn is_exact_palette_command(low: str) -> bool {
+    low == "auto"
+        || low == "light"
+        || low == "dark"
+        || low == "ro"
+        || low == "readonly"
+        || low == "rec"
+        || low == "reconcile"
+        || low == "recs"
+        || low == "reconcile-source"
+        || low == "quit"
+        || low == "q"
+        || low == "exit"
+        || low == "inc"
+        || low == "incidents"
+        || low == "revisions"
+        || low == "rollout-restart"
+        || low == "relations"
+        || low == "rel"
+        || low == "rels"
+        || low == "relation"
+        || low == "contexts"
+        || low == "ctx"
+        || low == "context"
+        || low == "themes"
+        || low == "theme"
+        || low == "columns"
+        || low == "col"
+        || low == "ns"
+        || low == "namespace"
+        || low == "namespaces"
+        || low == "all"
+        || low == "help"
+        || low == "triage"
+        || low == "diff"
+        || low == "bookmark"
+        || low == "rollout"
+        || low == "restart"
+        || low == "pin"
+        || low == "unpin"
+        || low == "pins"
+        || low == "back"
+        || low == "forward"
+        || low == "wide"
+}
+
+/// Executes a `:command` palette command string.
+pub fn AppState.run_command(mut s: AppState, raw_cmd: str) -> tui.Action {
+    let cmd = raw_cmd.trim()
+    s.overlay = OverlayMode.None
+    if cmd.is_empty() {
+        return tui.Action.Redraw
+    }
+    let low = ascii_lower(cmd)
+    if low == "q" || low == "quit" || low == "exit" {
+        return tui.Action.Quit
+    }
+    if low == "help" {
+        s.overlay = OverlayMode.Help
+        return tui.Action.Redraw
+    }
+    if low == "back" {
+        s.nav_go_back()
+        return tui.Action.Redraw
+    }
+    if low == "forward" {
+        s.nav_go_forward()
+        return tui.Action.Redraw
+    }
+    if low == "ctx" || low == "context" || low == "contexts" {
+        s.picker_cursor = 0
+        s.overlay = OverlayMode.ContextPicker
+        return tui.Action.Redraw
+    }
+    if low == "ns" || low == "namespace" {
+        s.picker_cursor = 0
+        s.overlay = OverlayMode.NamespacePicker
+        return tui.Action.Redraw
+    }
+    if low == "all" {
+        s.switch_namespace(.None)
+        return tui.Action.Redraw
+    }
+    if low == "triage" || low == "incidents" || low == "inc" {
+        open_triage(mut s)
+        return tui.Action.Redraw
+    }
+    if low == "rel" || low == "rels" || low == "relations" || low == "relation" {
+        s.open_relations()
+        return tui.Action.Redraw
+    }
+    if low == "restart" || low == "rollout-restart" {
+        s.trigger_rollout_restart()
+        return tui.Action.Redraw
+    }
+    if low == "rollout" || low == "revisions" {
+        s.open_rollout_history()
+        return tui.Action.Redraw
+    }
+    if low == "bookmark" || low.starts_with("bookmark ") {
+        let label = if low.starts_with("bookmark ") {
+            let v: view str = cmd[9..cmd.len()]
+            v.to_owned().trim()
+        } else {
+            "baseline"
+        }
+        s.capture_snapshot_bookmark(label)
+        return tui.Action.Redraw
+    }
+    if low == "diff" {
+        s.open_snapshot_diff()
+        return tui.Action.Redraw
+    }
+    if low == "pin" || low.starts_with("pin ") {
+        let pin_name = if low.starts_with("pin ") {
+            let v: view str = cmd[4..cmd.len()]
+            v.to_owned().trim()
+        } else {
+            s.active_kind.api_resource.plural.clone()
+        }
+        let eff_name = if pin_name.is_empty() { s.active_kind.api_resource.plural.clone() } else { pin_name }
+        let pin = ViewPin {
+            name: eff_name.clone(),
+            resource: s.active_kind.api_resource.plural.clone(),
+            r#namespace: s.active_namespace.clone(),
+            filter: s.filter_query.clone(),
+        }
+        let slot = upsert_view_pin(mut s.view_pins, pin)
+        if slot > 0 {
+            s.config_dirty = true
+            s.set_toast(tui.kit.ToastKind.Ok, "★ Pinned #$slot: $eff_name")
+        } else {
+            s.set_toast(tui.kit.ToastKind.Warn, "Could not save pin (max 9 pins reached)")
+        }
+        return tui.Action.Redraw
+    }
+    if low == "unpin" || low.starts_with("unpin ") {
+        let key = if low.starts_with("unpin ") {
+            let v: view str = cmd[6..cmd.len()]
+            v.to_owned().trim()
+        } else {
+            ""
+        }
+        if key.is_empty() {
+            s.set_toast(tui.kit.ToastKind.Info, "Usage: :unpin <slot|name>")
+        } else if remove_view_pin(mut s.view_pins, key) {
+            s.config_dirty = true
+            s.set_toast(tui.kit.ToastKind.Ok, "Removed pin '$key'")
+        } else {
+            s.set_toast(tui.kit.ToastKind.Warn, "Pin '$key' not found")
+        }
+        return tui.Action.Redraw
+    }
+    if low == "pins" {
+        if s.view_pins.is_empty() {
+            s.set_toast(tui.kit.ToastKind.Info, "No pins yet — use :pin <name>")
+        } else {
+            let parts: Vec<str> = Vec.with_capacity(s.view_pins.len())
+            for i in 0u64..s.view_pins.len() {
+                parts.push("${i + 1}:${s.view_pins[i].name}")
+            }
+            s.set_toast(tui.kit.ToastKind.Info, "Pins: ${std.text.join(parts, " ")}")
+        }
+        return tui.Action.Redraw
+    }
+    if low == "reconcile" || low == "rec" {
+        s.trigger_flux_reconcile(false)
+        return tui.Action.Redraw
+    }
+    if low == "reconcile-source" || low == "recs" {
+        s.trigger_flux_reconcile(true)
+        return tui.Action.Redraw
+    }
+    if low == "wide" {
+        s.toggle_wide_mode()
+        return tui.Action.Redraw
+    }
+    if low == "col" || low == "columns" || low.starts_with("col ") || low.starts_with("columns ") {
+        let rest = if low.starts_with("columns ") {
+            let v: view str = cmd[8..cmd.len()]
+            v.to_owned()
+        } else if low.starts_with("col ") {
+            let v: view str = cmd[4..cmd.len()]
+            v.to_owned()
+        } else {
+            ""
+        }
+        s.run_col_command(rest)
+        return tui.Action.Redraw
+    }
+    if low == "theme" || low == "themes" {
+        s.open_theme_picker()
+        return tui.Action.Redraw
+    }
+    if low == "light" || low == "dark" || low == "auto" {
+        s.appearance = parse_appearance(low)
+        s.config_dirty = true
+        s.set_toast(tui.kit.ToastKind.Ok, "Appearance: ${s.appearance.label(s.system_is_light)}")
+        return tui.Action.Redraw
+    }
+    if low.starts_with("appearance ") {
+        let rest_v: view str = low[11..low.len()]
+        s.appearance = parse_appearance(rest_v.to_owned())
+        s.config_dirty = true
+        s.set_toast(tui.kit.ToastKind.Ok, "Appearance: ${s.appearance.label(s.system_is_light)}")
+        return tui.Action.Redraw
+    }
+    if low.starts_with("theme ") {
+        let rest_v: view str = low[6..low.len()]
+        let (fam, explicit_app) = split_theme_and_appearance(rest_v.to_owned())
+        s.theme_name = fam.clone()
+        if explicit_app is .Some(a) {
+            s.appearance = a
+        }
+        s.config_dirty = true
+        s.set_toast(tui.kit.ToastKind.Ok, "Theme: $fam (${s.appearance.label(s.system_is_light)})")
+        return tui.Action.Redraw
+    }
+    if low == "readonly" || low == "ro" {
+        if s.read_only && s.read_only_locked {
+            s.set_toast(tui.kit.ToastKind.Warn, "Read-only mode is locked by --readonly")
+            return tui.Action.Redraw
+        }
+        s.read_only = !s.read_only
+        let label = if s.read_only { "ENABLED" } else { "disabled" }
+        s.set_toast(
+            if s.read_only { tui.kit.ToastKind.Warn } else { tui.kit.ToastKind.Info },
+            "Read-only guardrail $label",
+        )
+        if !s.demo_mode {
+            s.pending_cmds.push(BackendCmd.SetReadOnly { read_only: s.read_only })
+        }
+        return tui.Action.Redraw
+    }
+    if resolve_resource(s.catalog, cmd) is .Some(kind) {
+        s.switch_kind(kind)
+        return tui.Action.Redraw
+    }
+    // Fallback: pick top fuzzy match if any
+    let ranked = rank_palette(s.catalog, cmd, 1)
+    if !ranked.is_empty() {
+        if resolve_resource(s.catalog, ranked[0].command) is .Some(kind) {
+            s.switch_kind(kind)
+            return tui.Action.Redraw
+        }
+    }
+    s.set_toast(tui.kit.ToastKind.Warn, "Unknown command or resource: ':$cmd'")
+    tui.Action.Redraw
+}
+
+/// Handles routed `Msg` (widget clicks + background worker replies).
+pub fn handle_msg(mut s: AppState, move msg: Msg) -> tui.Action {
+    match move msg {
+        Msg.Quit => tui.Action.Quit,
+        Msg.CancelOverlay => {
+            s.overlay = OverlayMode.None
+            tui.Action.Redraw
+        },
+        Msg.ConfirmDelete => {
+            s.execute_delete()
+            tui.Action.Redraw
+        },
+        Msg.SelectRow { idx } => {
+            s.table.select(idx, s.rows.len(), s.viewport_rows)
+            tui.Action.Redraw
+        },
+        Msg.Backend { reply } => {
+            match reply {
+                BackendReply.MetaLoaded { context_name, contexts, server_version, namespaces } => {
+                    s.context_name = context_name
+                    if !contexts.is_empty() { s.contexts = contexts }
+                    if !server_version.is_empty() { s.server_version = server_version }
+                    if !namespaces.is_empty() { s.namespaces = namespaces }
+                },
+                BackendReply.DiscoveryLoaded { discovery } => {
+                    merge_discovery(mut s.catalog, discovery)
+                },
+                BackendReply.Listed { plural, cache_key, gen, prewarm, append, done, elapsed_ms, items } => {
+                    if prewarm {
+                        if append {
+                            if s.cache.get_cloned(cache_key) is .Some(existing) {
+                                let merged = existing
+                                for i in 0u64..items.len() {
+                                    merged.push(items[i].clone())
+                                }
+                                s.cache.insert(cache_key, merged)
+                            } else {
+                                s.cache.insert(cache_key, items)
+                            }
+                        } else {
+                            s.cache.insert(cache_key, items)
+                        }
+                    } else if plural == s.active_kind.api_resource.plural && gen == s.list_gen {
+                        s.last_fetch_ms = .Some(elapsed_ms)
+                        s.loading = !done
+                        if append {
+                            s.append_streamed_objects(items)
+                        } else {
+                            s.objects = items
+                            s.reproject_objects()
+                        }
+                        if done {
+                            s.cache.insert(cache_key, s.objects.clone())
+                            s.queue_prewarm()
+                        }
+                    }
+                },
+                BackendReply.ListedTable { plural, cache_key, gen, prewarm, elapsed_ms, table } => {
+                    s.table_cache.insert(cache_key, table.clone())
+                    if !prewarm && plural == s.active_kind.api_resource.plural && gen == s.list_gen && s.active_custom_view().is_none() {
+                        s.last_fetch_ms = .Some(elapsed_ms)
+                        s.loading = false
+                        s.custom_col_titles = .Some(table.col_titles)
+                        s.objects = table.objects
+                        s.all_rows = table.rows
+                        s.rebuild_rows()
+                        s.queue_prewarm()
+                    }
+                },
+                BackendReply.EventsLoaded { events, events_ns } => {
+                    if events_ns == s.active_namespace {
+                        s.events = events
+                    }
+                },
+                BackendReply.LogsLoaded { pod_name, lines, detail_gen } => {
+                    if !(s.view_mode is ViewMode.Logs) {
+                        return tui.Action.None
+                    }
+                    if detail_gen != 0u64 && detail_gen != s.detail_gen {
+                        return tui.Action.None
+                    }
+                    s.detail_title = "Logs — $pod_name"
+                    s.apply_log_lines(lines)
+                    if s.log_follow {
+                        s.detail_scroll = s.detail_max_scroll()
+                    }
+                },
+                BackendReply.ObjectLoaded { obj, target_view, detail_gen } => {
+                    if detail_gen != 0u64 && detail_gen != s.detail_gen {
+                        return tui.Action.None
+                    }
+                    let name = (obj.metadata.name ?? "<unnamed>").clone()
+                    let ns = (obj.metadata.r#namespace ?? "").clone()
+                    if target_view == 3u8 {
+                        let pool = s.gather_relation_pool()
+                        let rels = compute_relations(s.catalog, s.active_kind, obj, pool, s.events)
+                        s.relations = .Some(rels)
+                        s.relations_cursor = 0
+                    } else if target_view == 2u8 {
+                        let report = diagnose_object(s.active_kind, obj, s.events)
+                        s.incident = .Some(report)
+                    } else if target_view == 1u8 {
+                        s.detail_object = .Some(obj.clone())
+                        s.secret_decoded = false
+                        let related = filter_related_events(s.events, s.active_kind.api_resource.kind, ns, name)
+                        s.detail_lines = format_object_describe(obj, related)
+                        s.rebuild_detail_matches()
+                    } else {
+                        s.detail_object = .Some(obj.clone())
+                        s.secret_decoded = false
+                        s.detail_lines = format_object_manifest(obj)
+                        s.rebuild_detail_matches()
+                    }
+                    s.detail_scroll = 0
+                },
+                BackendReply.RolloutLoaded { deploy, replicasets, r#namespace, detail_gen } => {
+                    if detail_gen != 0u64 && detail_gen != s.detail_gen {
+                        return tui.Action.None
+                    }
+                    s.loading = false
+                    s.rollout_cursor = 0
+                    s.cache.insert(resource_cache_key("replicasets", r#namespace), replicasets.clone())
+                    let hist = compute_rollout_history(deploy, replicasets, s.now_secs)
+                    s.rollout = .Some(hist)
+                },
+                BackendReply.ContextSwitched { context_name } => {
+                    s.context_name = context_name.clone()
+                    s.cache = Map.new()
+                    s.table_cache = Map.new()
+                    s.events = []
+                    s.objects = []
+                    s.all_rows = []
+                    s.rows = []
+                    s.namespaces = []
+                    s.server_version = ""
+                    s.prewarmed = false
+                    s.snapshot_bookmarks = Map.new()
+                    s.selected_uids = Set.new()
+                    s.custom_col_titles = .None
+                    s.table = tui.kit.TableState.new()
+                    s.clear_detail_state()
+                    s.view_mode = ViewMode.Table
+                    s.overlay = OverlayMode.None
+                    s.set_toast(tui.kit.ToastKind.Ok, "Switched context to $context_name")
+                    s.pending_cmds.push(BackendCmd.BootstrapMeta)
+                    s.pending_cmds.push(BackendCmd.Discover)
+                    s.queue_live_list(false)
+                },
+                BackendReply.Mutated { message, refresh } => {
+                    if !message.is_empty() {
+                        s.set_toast(tui.kit.ToastKind.Ok, message)
+                    }
+                    if refresh {
+                        s.reload_current()
+                    }
+                },
+                BackendReply.Error { message } => {
+                    s.loading = false
+                    s.set_toast(tui.kit.ToastKind.Danger, message)
+                },
+            }
+            tui.Action.Redraw
+        },
+    }
+}
+
+priv fn push_ascii_char(mut s: str, code: u32) {
+    if code >= 32u32 && code <= 126u32 {
+        let b = std.bytes.Bytes.with_capacity(1)
+        b.push_byte(code.to_u8())
+        let ch = b.to_str() ?? ""
+        s.push(ch)
+    }
+}
+
+priv fn pop_last_byte(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let end = s.floor_char_boundary(s.len() - 1)
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+/// Neovim-style `Ctrl+W`: deletes trailing spaces and the preceding word segment.
+priv fn pop_last_word(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 0x20u8 {
+        end -= 1
+    }
+    while end > 0 && s.byte(end - 1) != 0x20u8 && s.byte(end - 1) != 0x2Fu8 && s.byte(end - 1) != 0x2Du8 {
+        end -= 1
+    }
+    if end == s.len() && end > 0 {
+        end -= 1
+    }
+    let safe_end = s.floor_char_boundary(end)
+    let v: view str = s[0..safe_end]
+    v.to_owned()
+}
+
+priv fn step_cursor_down(cur: u64, total: u64, delta: u64) -> u64 {
+    if total == 0 {
+        return 0u64
+    }
+    let next = cur + delta
+    if next >= total { total - 1 } else { next }
+}
+
+priv fn step_cursor_up(cur: u64, delta: u64) -> u64 {
+    if cur > delta { cur - delta } else { 0u64 }
+}
+
+/// Handles raw keyboard/terminal events that were not consumed by a widget click.
+pub fn handle_event(mut s: AppState, ev: terminal.Event, _rx: [u8]) -> tui.Action {
+    // Live system/terminal light & dark mode tracking (OSC 11 & DEC mode 2031)
+    if ev is terminal.Event.Background { light, rgb: _ } {
+        if s.system_is_light != light {
+            s.system_is_light = light
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    let terminal.Event.Key { code, mods, kind, key: _, us_key: _ } = ev else {
+        return tui.Action.None
+    }
+    if kind == terminal.KEY_RELEASE {
+        return tui.Action.None
+    }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let is_esc = code == terminal.KEY_ESCAPE || (ctrl && code == '[')
+
+    // Ctrl+C always quits cleanly
+    if ctrl && (code == 'c' || code == 'C') {
+        return tui.Action.Quit
+    }
+
+    // 1. Overlay-specific input handling
+    match s.overlay {
+        OverlayMode.CommandPalette => {
+            if is_esc {
+                s.overlay = OverlayMode.None
+                return tui.Action.Redraw
+            }
+            let ranked = rank_palette(s.catalog, s.palette_input, 10)
+            if code == terminal.KEY_ENTER {
+                let raw_in = s.palette_input.trim()
+                let low_in = ascii_lower(raw_in)
+                let target = if raw_in.contains(" ") || (s.palette_cursor == 0 && is_exact_palette_command(low_in)) {
+                    s.palette_input.clone()
+                } else if !ranked.is_empty() && s.palette_cursor < ranked.len() {
+                    ranked[s.palette_cursor].command.clone()
+                } else {
+                    s.palette_input.clone()
+                }
+                return s.run_command(target)
+            }
+            if code == terminal.KEY_UP || (ctrl && (code == 'p' || code == 'k')) {
+                if s.palette_cursor > 0 { s.palette_cursor -= 1 }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_DOWN || (ctrl && (code == 'n' || code == 'j')) || code == terminal.KEY_TAB {
+                if !ranked.is_empty() && s.palette_cursor + 1 < ranked.len() {
+                    s.palette_cursor += 1
+                }
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'w' {
+                s.palette_input = pop_last_word(s.palette_input)
+                s.palette_cursor = 0
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'u' {
+                s.palette_input = ""
+                s.palette_cursor = 0
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_BACKSPACE {
+                s.palette_input = pop_last_byte(s.palette_input)
+                s.palette_cursor = 0
+                return tui.Action.Redraw
+            }
+            if !ctrl && code >= 32u32 && code <= 126u32 {
+                push_ascii_char(mut s.palette_input, code)
+                s.palette_cursor = 0
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        OverlayMode.Filter => {
+            if is_esc {
+                s.overlay = OverlayMode.None
+                s.filter_input = ""
+                s.filter_query = ""
+                s.rebuild_rows()
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_ENTER {
+                s.overlay = OverlayMode.None
+                s.filter_query = s.filter_input.clone()
+                s.rebuild_rows()
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'w' {
+                s.filter_input = pop_last_word(s.filter_input)
+                s.filter_query = s.filter_input.clone()
+                s.rebuild_rows()
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'u' {
+                s.filter_input = ""
+                s.filter_query = ""
+                s.rebuild_rows()
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_BACKSPACE {
+                s.filter_input = pop_last_byte(s.filter_input)
+                s.filter_query = s.filter_input.clone()
+                s.rebuild_rows()
+                return tui.Action.Redraw
+            }
+            if !ctrl && code >= 32u32 && code <= 126u32 {
+                push_ascii_char(mut s.filter_input, code)
+                s.filter_query = s.filter_input.clone()
+                s.rebuild_rows()
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        OverlayMode.DetailFilter => {
+            if is_esc {
+                s.overlay = OverlayMode.None
+                s.detail_filter_input = ""
+                s.detail_filter_query = ""
+                s.detail_match_cursor = 0
+                s.rebuild_detail_matches()
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_ENTER {
+                s.overlay = OverlayMode.None
+                s.detail_filter_query = s.detail_filter_input.clone()
+                s.detail_match_cursor = 0
+                s.rebuild_detail_matches()
+                s.detail_scroll_to_current_match()
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_TAB || (ctrl && code == 'f') {
+                s.detail_filter_mode = !s.detail_filter_mode
+                s.rebuild_detail_matches()
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'w' {
+                s.detail_filter_input = pop_last_word(s.detail_filter_input)
+                s.detail_filter_query = s.detail_filter_input.clone()
+                s.detail_match_cursor = 0
+                s.rebuild_detail_matches()
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'u' {
+                s.detail_filter_input = ""
+                s.detail_filter_query = ""
+                s.detail_match_cursor = 0
+                s.rebuild_detail_matches()
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_BACKSPACE {
+                s.detail_filter_input = pop_last_byte(s.detail_filter_input)
+                s.detail_filter_query = s.detail_filter_input.clone()
+                s.detail_match_cursor = 0
+                s.rebuild_detail_matches()
+                return tui.Action.Redraw
+            }
+            if !ctrl && code >= 32u32 && code <= 126u32 {
+                push_ascii_char(mut s.detail_filter_input, code)
+                s.detail_filter_query = s.detail_filter_input.clone()
+                s.detail_match_cursor = 0
+                s.rebuild_detail_matches()
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        OverlayMode.NamespacePicker => {
+            // Item 0 is "<all namespaces>", items 1.. are s.namespaces
+            let total = s.namespaces.len() + 1
+            if is_esc || (!ctrl && code == 'q') {
+                s.overlay = OverlayMode.None
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_UP || (!ctrl && code == 'k') || (ctrl && (code == 'p' || code == 'k')) {
+                if s.picker_cursor > 0 { s.picker_cursor -= 1 }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_DOWN || (!ctrl && code == 'j') || (ctrl && (code == 'n' || code == 'j')) {
+                if s.picker_cursor + 1 < total { s.picker_cursor += 1 }
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'd' {
+                s.picker_cursor = step_cursor_down(s.picker_cursor, total, 5u64)
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'u' {
+                s.picker_cursor = step_cursor_up(s.picker_cursor, 5u64)
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'g') || code == terminal.KEY_HOME {
+                s.picker_cursor = 0
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'G') || code == terminal.KEY_END {
+                if total > 0 { s.picker_cursor = total - 1 }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_ENTER {
+                if s.picker_cursor == 0 {
+                    s.switch_namespace(.None)
+                } else if s.picker_cursor > 0 && s.picker_cursor <= s.namespaces.len() {
+                    let ns = s.namespaces[s.picker_cursor - 1].clone()
+                    s.switch_namespace(.Some(ns))
+                } else {
+                    s.overlay = OverlayMode.None
+                }
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        OverlayMode.ContextPicker => {
+            let total = s.contexts.len()
+            if is_esc || (!ctrl && code == 'q') {
+                s.overlay = OverlayMode.None
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_UP || (!ctrl && code == 'k') || (ctrl && (code == 'p' || code == 'k')) {
+                if s.picker_cursor > 0 { s.picker_cursor -= 1 }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_DOWN || (!ctrl && code == 'j') || (ctrl && (code == 'n' || code == 'j')) {
+                if total > 0 && s.picker_cursor + 1 < total { s.picker_cursor += 1 }
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'd' {
+                s.picker_cursor = step_cursor_down(s.picker_cursor, total, 5u64)
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'u' {
+                s.picker_cursor = step_cursor_up(s.picker_cursor, 5u64)
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'g') || code == terminal.KEY_HOME {
+                s.picker_cursor = 0
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'G') || code == terminal.KEY_END {
+                if total > 0 { s.picker_cursor = total - 1 }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_ENTER && total > 0 && s.picker_cursor < total {
+                let next_ctx = s.contexts[s.picker_cursor].clone()
+                s.overlay = OverlayMode.None
+                if s.demo_mode {
+                    s.context_name = next_ctx.clone()
+                    s.set_toast(tui.kit.ToastKind.Ok, "Switched context to $next_ctx")
+                } else {
+                    s.pending_cmds.push(BackendCmd.SwitchContext { context_name: next_ctx })
+                }
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        OverlayMode.ThemePicker => {
+            let themes = builtin_themes()
+            let total = themes.len()
+            if is_esc || (!ctrl && code == 'q') {
+                s.theme_name = s.theme_before_picker.clone()
+                s.appearance = s.appearance_before_picker
+                s.overlay = OverlayMode.None
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_TAB || (!ctrl && (code == 'm' || code == 'M')) {
+                s.appearance = s.appearance.next()
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_UP || (!ctrl && code == 'k') || (ctrl && (code == 'p' || code == 'k')) {
+                if s.picker_cursor > 0 {
+                    s.picker_cursor -= 1
+                    s.theme_name = themes[s.picker_cursor].id.clone()
+                }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_DOWN || (!ctrl && code == 'j') || (ctrl && (code == 'n' || code == 'j')) {
+                if total > 0 && s.picker_cursor + 1 < total {
+                    s.picker_cursor += 1
+                    s.theme_name = themes[s.picker_cursor].id.clone()
+                }
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'd' {
+                s.picker_cursor = step_cursor_down(s.picker_cursor, total, 5u64)
+                if total > 0 { s.theme_name = themes[s.picker_cursor].id.clone() }
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'u' {
+                s.picker_cursor = step_cursor_up(s.picker_cursor, 5u64)
+                if total > 0 { s.theme_name = themes[s.picker_cursor].id.clone() }
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'g') || code == terminal.KEY_HOME {
+                s.picker_cursor = 0
+                if total > 0 { s.theme_name = themes[0].id.clone() }
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'G') || code == terminal.KEY_END {
+                if total > 0 {
+                    s.picker_cursor = total - 1
+                    s.theme_name = themes[s.picker_cursor].id.clone()
+                }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_ENTER && total > 0 && s.picker_cursor < total {
+                let chosen = themes[s.picker_cursor]
+                s.theme_name = chosen.id.clone()
+                s.config_dirty = true
+                s.overlay = OverlayMode.None
+                s.set_toast(tui.kit.ToastKind.Ok, "Theme saved: ${chosen.label} (${s.appearance.label(s.system_is_light)})")
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        OverlayMode.ConfirmDelete => {
+            if is_esc || (!ctrl && (code == 'n' || code == 'N')) {
+                s.overlay = OverlayMode.None
+                return tui.Action.Redraw
+            }
+            if (!ctrl && (code == 'y' || code == 'Y')) || code == terminal.KEY_ENTER {
+                s.execute_delete()
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        OverlayMode.Help => {
+            if is_esc || (!ctrl && (code == '?' || code == 'q')) || code == terminal.KEY_ENTER {
+                s.overlay = OverlayMode.None
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        OverlayMode.None => {},
+    }
+
+    // Dismiss any prior transient toast on the next keypress outside modals
+    if s.overlay is OverlayMode.None && s.toast.is_some() {
+        s.toast = .None
+        s.toast_expires_ns = 0u64
+    }
+
+    // 2. Detail view scrolling, filtering/search & return to Table
+    if !(s.view_mode is ViewMode.Table) {
+        let is_text_detail = match s.view_mode {
+            ViewMode.Yaml | ViewMode.Describe | ViewMode.Logs => true,
+            _ => false,
+        }
+        if is_esc {
+            if is_text_detail && s.detail_has_active_filter() {
+                s.reset_detail_filters()
+                return tui.Action.Redraw
+            }
+            s.clear_detail_state()
+            s.view_mode = ViewMode.Table
+            return tui.Action.Redraw
+        }
+        if !ctrl && code == 'q' {
+            s.clear_detail_state()
+            s.view_mode = ViewMode.Table
+            return tui.Action.Redraw
+        }
+        // Neovim jump list works from detail/secondary views too
+        if ctrl && (code == 'o' || code == 'O') {
+            if s.nav_history.can_go_back() {
+                s.nav_go_back()
+            } else {
+                s.clear_detail_state()
+                s.view_mode = ViewMode.Table
+            }
+            return tui.Action.Redraw
+        }
+        if ctrl && (code == 'i' || code == 'I' || code == ']') {
+            s.nav_go_forward()
+            return tui.Action.Redraw
+        }
+        if is_text_detail {
+            if !ctrl && code == 'x' && (s.view_mode is ViewMode.Yaml || s.view_mode is ViewMode.Describe) {
+                s.toggle_secret_decode()
+                return tui.Action.Redraw
+            }
+            if !ctrl && code == '/' {
+                s.detail_filter_input = s.detail_filter_query.clone()
+                s.overlay = OverlayMode.DetailFilter
+                return tui.Action.Redraw
+            }
+            if !ctrl && code == 'f' {
+                s.detail_filter_mode = !s.detail_filter_mode
+                s.rebuild_detail_matches()
+                s.detail_scroll_to_current_match()
+                return tui.Action.Redraw
+            }
+            if !ctrl && code == 'i' {
+                s.detail_case_sensitive = !s.detail_case_sensitive
+                s.rebuild_detail_matches()
+                return tui.Action.Redraw
+            }
+            if !ctrl && code == 'n' {
+                s.detail_jump_match(true)
+                return tui.Action.Redraw
+            }
+            if !ctrl && code == 'N' {
+                s.detail_jump_match(false)
+                return tui.Action.Redraw
+            }
+            if s.view_mode is ViewMode.Logs {
+                if !ctrl && code == 'e' {
+                    s.log_level_filter = if s.log_level_filter is LogLevelFilter.Error {
+                        LogLevelFilter.All
+                    } else {
+                        LogLevelFilter.Error
+                    }
+                    s.detail_match_cursor = 0
+                    s.rebuild_detail_matches()
+                    return tui.Action.Redraw
+                }
+                if !ctrl && code == 'w' {
+                    s.log_level_filter = if s.log_level_filter is LogLevelFilter.Warn {
+                        LogLevelFilter.All
+                    } else {
+                        LogLevelFilter.Warn
+                    }
+                    s.detail_match_cursor = 0
+                    s.rebuild_detail_matches()
+                    return tui.Action.Redraw
+                }
+                if !ctrl && code == 'a' {
+                    s.log_level_filter = LogLevelFilter.All
+                    s.detail_match_cursor = 0
+                    s.rebuild_detail_matches()
+                    return tui.Action.Redraw
+                }
+                if !ctrl && code == 'J' {
+                    s.log_json_pretty = !s.log_json_pretty
+                    s.apply_log_lines(s.log_raw_lines.clone())
+                    let lbl = if s.log_json_pretty { "ON" } else { "OFF" }
+                    s.set_toast(tui.kit.ToastKind.Info, "JSON pretty-print: $lbl")
+                    return tui.Action.Redraw
+                }
+                if !ctrl && code == 'p' {
+                    s.log_previous = !s.log_previous
+                    s.refetch_active_logs()
+                    let lbl = if s.log_previous { "ON" } else { "OFF" }
+                    s.set_toast(tui.kit.ToastKind.Info, "Previous container logs: $lbl")
+                    return tui.Action.Redraw
+                }
+                if !ctrl && code == 'c' {
+                    if s.log_containers.len() > 1 {
+                        s.log_container_idx = (s.log_container_idx + 1) % s.log_containers.len()
+                        let cname = s.log_containers[s.log_container_idx].clone()
+                        s.refetch_active_logs()
+                        s.set_toast(tui.kit.ToastKind.Info, "Container: $cname")
+                        return tui.Action.Redraw
+                    }
+                }
+                if !ctrl && code == 's' {
+                    s.log_follow = !s.log_follow
+                    if s.log_follow {
+                        s.detail_scroll = s.detail_max_scroll()
+                        s.log_last_poll_ns = 0u64
+                        if !s.demo_mode {
+                            s.refetch_active_logs()
+                        }
+                    }
+                    return tui.Action.Redraw
+                }
+            }
+        }
+        let half_page = if s.viewport_rows > 2 { s.viewport_rows / 2 } else { 1u64 }
+        let full_page = if s.viewport_rows > 0 { s.viewport_rows } else { 1u64 }
+        if s.view_mode is ViewMode.Diff {
+            let total_df = if s.diff_report is .Some(rep) { rep.changes.len() } else { 0u64 }
+            if code == terminal.KEY_DOWN || (!ctrl && code == 'j') {
+                s.diff_cursor = step_cursor_down(s.diff_cursor, total_df, 1u64)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_UP || (!ctrl && code == 'k') {
+                s.diff_cursor = step_cursor_up(s.diff_cursor, 1u64)
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'd' {
+                s.diff_cursor = step_cursor_down(s.diff_cursor, total_df, half_page)
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'u' {
+                s.diff_cursor = step_cursor_up(s.diff_cursor, half_page)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_DOWN || (ctrl && code == 'f') {
+                s.diff_cursor = step_cursor_down(s.diff_cursor, total_df, full_page)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_UP || (ctrl && code == 'b') {
+                s.diff_cursor = step_cursor_up(s.diff_cursor, full_page)
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'g') || code == terminal.KEY_HOME {
+                s.diff_cursor = 0
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'G') || code == terminal.KEY_END {
+                if total_df > 0 {
+                    s.diff_cursor = total_df - 1
+                }
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'r') || (ctrl && code == 'r') {
+                s.open_snapshot_diff()
+                return tui.Action.Redraw
+            }
+            if !ctrl && code == 'B' {
+                let lbl = if s.diff_report is .Some(rep) { rep.baseline_label.clone() } else { "baseline" }
+                s.capture_snapshot_bookmark(lbl)
+                let saved_toast = s.toast.clone()
+                s.open_snapshot_diff()
+                s.toast = saved_toast
+                return tui.Action.Redraw
+            }
+            if !ctrl && code == ':' {
+                s.palette_input = ""
+                s.palette_cursor = 0
+                s.overlay = OverlayMode.CommandPalette
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        }
+        if s.view_mode is ViewMode.Rollout {
+            let total_ro = if s.rollout is .Some(hist) { hist.revisions.len() } else { 0u64 }
+            if code == terminal.KEY_DOWN || (!ctrl && code == 'j') {
+                s.rollout_cursor = step_cursor_down(s.rollout_cursor, total_ro, 1u64)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_UP || (!ctrl && code == 'k') {
+                s.rollout_cursor = step_cursor_up(s.rollout_cursor, 1u64)
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'd' {
+                s.rollout_cursor = step_cursor_down(s.rollout_cursor, total_ro, half_page)
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'u' {
+                s.rollout_cursor = step_cursor_up(s.rollout_cursor, half_page)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_DOWN || (ctrl && code == 'f') {
+                s.rollout_cursor = step_cursor_down(s.rollout_cursor, total_ro, full_page)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_UP || (ctrl && code == 'b') {
+                s.rollout_cursor = step_cursor_up(s.rollout_cursor, full_page)
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'g') || code == terminal.KEY_HOME {
+                s.rollout_cursor = 0
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'G') || code == terminal.KEY_END {
+                if total_ro > 0 {
+                    s.rollout_cursor = total_ro - 1
+                }
+                return tui.Action.Redraw
+            }
+            if !ctrl && code == 'o' {
+                s.trigger_rollout_restart()
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'r') || (ctrl && code == 'r') {
+                s.open_rollout_history()
+                return tui.Action.Redraw
+            }
+            if !ctrl && code == 'C' {
+                s.copy_active_ref()
+                return tui.Action.Redraw
+            }
+            if !ctrl && code == 'K' {
+                s.copy_active_kubectl()
+                return tui.Action.Redraw
+            }
+            if !ctrl && code == ':' {
+                s.palette_input = ""
+                s.palette_cursor = 0
+                s.overlay = OverlayMode.CommandPalette
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        }
+        if s.view_mode is ViewMode.Triage {
+            let total_tr = if s.triage is .Some(rep) { rep.items.len() } else { 0u64 }
+            if code == terminal.KEY_DOWN || (!ctrl && code == 'j') {
+                s.triage_cursor = step_cursor_down(s.triage_cursor, total_tr, 1u64)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_UP || (!ctrl && code == 'k') {
+                s.triage_cursor = step_cursor_up(s.triage_cursor, 1u64)
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'd' {
+                s.triage_cursor = step_cursor_down(s.triage_cursor, total_tr, half_page)
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'u' {
+                s.triage_cursor = step_cursor_up(s.triage_cursor, half_page)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_DOWN || (ctrl && code == 'f') {
+                s.triage_cursor = step_cursor_down(s.triage_cursor, total_tr, full_page)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_UP || (ctrl && code == 'b') {
+                s.triage_cursor = step_cursor_up(s.triage_cursor, full_page)
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'g') || code == terminal.KEY_HOME {
+                s.triage_cursor = 0
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'G') || code == terminal.KEY_END {
+                if total_tr > 0 {
+                    s.triage_cursor = total_tr - 1
+                }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_ENTER {
+                s.jump_to_selected_triage(true)
+                return tui.Action.Redraw
+            }
+            if !ctrl && (code == 't' || code == ' ') {
+                s.jump_to_selected_triage(false)
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'r') || (ctrl && code == 'r') {
+                open_triage(mut s)
+                return tui.Action.Redraw
+            }
+            if !ctrl && code == ':' {
+                s.palette_input = ""
+                s.palette_cursor = 0
+                s.overlay = OverlayMode.CommandPalette
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        }
+        if !ctrl && code == 'C' {
+            s.copy_active_ref()
+            return tui.Action.Redraw
+        }
+        if !ctrl && code == 'K' {
+            s.copy_active_kubectl()
+            return tui.Action.Redraw
+        }
+        if !ctrl && code == '!' {
+            open_triage(mut s)
+            return tui.Action.Redraw
+        }
+        if s.view_mode is ViewMode.Relations {
+            let total_rel = if s.relations is .Some(rels) { rels.items.len() } else { 0u64 }
+            if code == terminal.KEY_DOWN || (!ctrl && code == 'j') {
+                s.relations_cursor = step_cursor_down(s.relations_cursor, total_rel, 1u64)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_UP || (!ctrl && code == 'k') {
+                s.relations_cursor = step_cursor_up(s.relations_cursor, 1u64)
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'd' {
+                s.relations_cursor = step_cursor_down(s.relations_cursor, total_rel, half_page)
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'u' {
+                s.relations_cursor = step_cursor_up(s.relations_cursor, half_page)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_DOWN || (ctrl && code == 'f') {
+                s.relations_cursor = step_cursor_down(s.relations_cursor, total_rel, full_page)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_UP || (ctrl && code == 'b') {
+                s.relations_cursor = step_cursor_up(s.relations_cursor, full_page)
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'g') || code == terminal.KEY_HOME {
+                s.relations_cursor = 0
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'G') || code == terminal.KEY_END {
+                if total_rel > 0 {
+                    s.relations_cursor = total_rel - 1
+                }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_ENTER {
+                s.jump_to_selected_relation()
+                return tui.Action.Redraw
+            }
+            if ctrl && (code == 'e' || code == 'y') {
+                return tui.Action.None
+            }
+        }
+        let max_scroll = s.detail_max_scroll()
+        if !(s.view_mode is ViewMode.Relations) {
+            if code == terminal.KEY_DOWN || (!ctrl && code == 'j') || (ctrl && code == 'e') {
+                if s.detail_scroll < max_scroll {
+                    s.detail_scroll += 1
+                }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_UP || (!ctrl && code == 'k') || (ctrl && code == 'y') {
+                if s.view_mode is ViewMode.Logs {
+                    s.log_follow = false
+                }
+                if s.detail_scroll > 0 { s.detail_scroll -= 1 }
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'd' {
+                let step = if s.detail_page_size() > 2 { s.detail_page_size() / 2 } else { 1u64 }
+                let next = s.detail_scroll + step
+                s.detail_scroll = if next >= max_scroll { max_scroll } else { next }
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'u' {
+                if s.view_mode is ViewMode.Logs {
+                    s.log_follow = false
+                }
+                let step = if s.detail_page_size() > 2 { s.detail_page_size() / 2 } else { 1u64 }
+                s.detail_scroll = if s.detail_scroll > step { s.detail_scroll - step } else { 0 }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_DOWN || (ctrl && code == 'f') {
+                let page = s.detail_page_size()
+                let next = s.detail_scroll + page
+                s.detail_scroll = if next >= max_scroll { max_scroll } else { next }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_UP || (ctrl && code == 'b') {
+                if s.view_mode is ViewMode.Logs {
+                    s.log_follow = false
+                }
+                let page = s.detail_page_size()
+                s.detail_scroll = if s.detail_scroll > page { s.detail_scroll - page } else { 0 }
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'g') || code == terminal.KEY_HOME {
+                if s.view_mode is ViewMode.Logs {
+                    s.log_follow = false
+                }
+                s.detail_scroll = 0
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'G') || code == terminal.KEY_END {
+                s.detail_scroll = max_scroll
+                if s.view_mode is ViewMode.Logs {
+                    s.log_follow = true
+                    s.log_last_poll_ns = 0u64
+                }
+                return tui.Action.Redraw
+            }
+        }
+        if !ctrl && code == 'l' && kind_supports_workload_logs(s.active_kind) {
+            s.open_logs()
+            return tui.Action.Redraw
+        }
+        if !ctrl && code == 'y' {
+            s.open_yaml()
+            return tui.Action.Redraw
+        }
+        if !ctrl && code == 'd' {
+            s.open_describe()
+            return tui.Action.Redraw
+        }
+        if !ctrl && code == 'X' {
+            s.open_diagnostics()
+            return tui.Action.Redraw
+        }
+        if !ctrl && code == 'R' {
+            s.open_relations()
+            return tui.Action.Redraw
+        }
+        if !ctrl && code == 'T' {
+            s.open_theme_picker()
+            return tui.Action.Redraw
+        }
+        if !ctrl && code == ':' {
+            s.palette_input = ""
+            s.palette_cursor = 0
+            s.overlay = OverlayMode.CommandPalette
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+
+    // 3. Primary Table view keybindings
+    if !ctrl && code == 'q' {
+        return tui.Action.Quit
+    }
+    if !ctrl && code == ':' {
+        s.palette_input = ""
+        s.palette_cursor = 0
+        s.overlay = OverlayMode.CommandPalette
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == '/' {
+        s.filter_input = s.filter_query.clone()
+        s.overlay = OverlayMode.Filter
+        return tui.Action.Redraw
+    }
+    if is_esc {
+        if !s.filter_query.is_empty() {
+            s.filter_query = ""
+            s.filter_input = ""
+            s.rebuild_rows()
+            return tui.Action.Redraw
+        }
+        if s.selected_uids.len() > 0 {
+            s.selected_uids = Set.new()
+            return tui.Action.Redraw
+        }
+        s.toast = .None
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == '?' {
+        s.overlay = OverlayMode.Help
+        return tui.Action.Redraw
+    }
+    // Neovim half-page / full-page / viewport motions in Table view
+    if ctrl && code == 'd' {
+        let half = if s.viewport_rows > 2 { s.viewport_rows / 2 } else { 1u64 }
+        let next = step_cursor_down(s.table.selected, s.rows.len(), half)
+        s.table.select(next, s.rows.len(), s.viewport_rows)
+        return tui.Action.Redraw
+    }
+    if ctrl && code == 'u' {
+        let half = if s.viewport_rows > 2 { s.viewport_rows / 2 } else { 1u64 }
+        let next = step_cursor_up(s.table.selected, half)
+        s.table.select(next, s.rows.len(), s.viewport_rows)
+        return tui.Action.Redraw
+    }
+    if ctrl && code == 'f' {
+        let page = if s.viewport_rows > 0 { s.viewport_rows } else { 1u64 }
+        let next = step_cursor_down(s.table.selected, s.rows.len(), page)
+        s.table.select(next, s.rows.len(), s.viewport_rows)
+        return tui.Action.Redraw
+    }
+    if ctrl && code == 'b' {
+        let page = if s.viewport_rows > 0 { s.viewport_rows } else { 1u64 }
+        let next = step_cursor_up(s.table.selected, page)
+        s.table.select(next, s.rows.len(), s.viewport_rows)
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'H' {
+        if !s.rows.is_empty() {
+            let target = if s.table.offset < s.rows.len() { s.table.offset } else { 0u64 }
+            s.table.select(target, s.rows.len(), s.viewport_rows)
+        }
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'M' {
+        if !s.rows.is_empty() {
+            let vis_end = if s.table.offset + s.viewport_rows < s.rows.len() {
+                s.table.offset + s.viewport_rows
+            } else {
+                s.rows.len()
+            }
+            let target = s.table.offset + (vis_end - s.table.offset) / 2
+            let clamped = if target >= s.rows.len() { s.rows.len() - 1 } else { target }
+            s.table.select(clamped, s.rows.len(), s.viewport_rows)
+        }
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'L' {
+        if !s.rows.is_empty() {
+            let vis_end = if s.table.offset + s.viewport_rows < s.rows.len() {
+                s.table.offset + s.viewport_rows
+            } else {
+                s.rows.len()
+            }
+            let target = if vis_end > 0 { vis_end - 1 } else { 0u64 }
+            s.table.select(target, s.rows.len(), s.viewport_rows)
+        }
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'n' {
+        s.picker_cursor = 0
+        s.overlay = OverlayMode.NamespacePicker
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == '0' {
+        s.switch_namespace(.None)
+        return tui.Action.Redraw
+    }
+    if !ctrl && code >= '1' && code <= '9' {
+        let slot = (code - '0').to_u64()
+        s.apply_view_pin(slot)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_BACKSPACE || (ctrl && (code == 'o' || code == 'O')) {
+        s.nav_go_back()
+        return tui.Action.Redraw
+    }
+    if (!ctrl && code == '>') || (ctrl && (code == 'i' || code == 'I' || code == ']')) {
+        s.nav_go_forward()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'B' {
+        s.capture_snapshot_bookmark("baseline")
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'D' {
+        s.open_snapshot_diff()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'c' {
+        s.picker_cursor = 0
+        s.overlay = OverlayMode.ContextPicker
+        return tui.Action.Redraw
+    }
+    if (!ctrl && code == 'r') || (ctrl && code == 'r') {
+        s.set_toast(tui.kit.ToastKind.Info, "Refreshing ${s.active_kind.api_resource.plural}...")
+        s.reload_current()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == ' ' {
+        if s.selected_row() is .Some(row) {
+            if s.selected_uids.contains(row.uid) {
+                let _ = s.selected_uids.remove(row.uid)
+            } else {
+                let _ = s.selected_uids.insert(row.uid)
+            }
+            return tui.Action.Redraw
+        }
+    }
+    if !ctrl && code == 'v' {
+        s.selected_uids = Set.new()
+        return tui.Action.Redraw
+    }
+    if (!ctrl && code == 'y') || code == terminal.KEY_ENTER {
+        s.open_yaml()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'd' {
+        s.open_describe()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'l' {
+        s.open_logs()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'o' {
+        s.trigger_rollout_restart()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'O' {
+        s.open_rollout_history()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == '!' {
+        open_triage(mut s)
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'C' {
+        s.copy_active_ref()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'K' {
+        s.copy_active_kubectl()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'X' {
+        s.open_diagnostics()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'R' {
+        s.open_relations()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'T' {
+        s.open_theme_picker()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 't' {
+        s.trigger_gitops_toggle()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'a' {
+        s.trigger_flux_reconcile(false)
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'A' {
+        s.trigger_flux_reconcile(true)
+        return tui.Action.Redraw
+    }
+    if !ctrl && (code == '+' || code == '=') {
+        s.trigger_scale(1)
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == '-' {
+        s.trigger_scale(-1)
+        return tui.Action.Redraw
+    }
+    if (ctrl && (code == 'x' || code == 'X')) || code == terminal.KEY_DELETE {
+        s.request_delete()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'w' {
+        s.toggle_wide_mode()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 's' {
+        let cols = s.cached_cols
+        if !cols.is_empty() {
+            let next_col = match s.table.sort {
+                .Some(cur) => (cur.col + 1) % cols.len(),
+                .None => 0u64,
+            }
+            let _ = s.table.toggle_sort(cols, next_col)
+            s.rebuild_rows()
+        }
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'S' {
+        let cols = s.cached_cols
+        if !cols.is_empty() {
+            let cur_col = match s.table.sort {
+                .Some(cur) => cur.col,
+                .None => 0u64,
+            }
+            let _ = s.table.toggle_sort(cols, cur_col)
+            s.rebuild_rows()
+        }
+        return tui.Action.Redraw
+    }
+
+    // Standard table navigation (Up/k, Down/j, PageUp, PageDown, Home/g, End/G)
+    if s.table.handle_key(ev, s.rows.len(), s.viewport_rows) {
+        return tui.Action.Redraw
+    }
+
+    tui.Action.None
+}

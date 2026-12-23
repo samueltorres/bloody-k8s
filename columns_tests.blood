@@ -1,0 +1,309 @@
+namespace bloody_k8s
+
+priv fn test_obj(
+    api_version: str,
+    kind: str,
+    ns: Option<str>,
+    name: str,
+    created: Option<str>,
+    fields: Vec<(str, str)>,
+    labels: Vec<(str, str)> = [],
+    annotations: Vec<(str, str)> = [],
+) -> kube.DynamicObject {
+    let lmap: Map<str, str> = Map.new()
+    for i in 0u64..labels.len() {
+        let (k, v) = labels[i]
+        lmap.insert(k.clone(), v.clone())
+    }
+    let amap: Map<str, str> = Map.new()
+    for i in 0u64..annotations.len() {
+        let (k, v) = annotations[i]
+        amap.insert(k.clone(), v.clone())
+    }
+    let data: Map<str, str> = Map.new()
+    for i in 0u64..fields.len() {
+        let (k, v) = fields[i]
+        data.insert(k.clone(), v.clone())
+    }
+    kube.DynamicObject {
+        types: .Some(kube.TypeMeta { api_version: api_version.clone(), kind: kind.clone() }),
+        metadata: kube.ObjectMeta {
+            name: .Some(name.clone()),
+            r#namespace: ns.clone(),
+            uid: .Some("uid-test"),
+            creation_timestamp: created.clone(),
+            labels: lmap,
+            annotations: amap,
+        },
+        data,
+    }
+}
+
+test "UTF-8 safety in format_age, short_flux_revision, and format_image_tag" {
+    // 4-byte emoji spanning byte 10 in format_age (now_secs == 0 fallback path)
+    let ts_utf8 = "2026-12-🚀🚀🚀🚀"
+    let age = format_age(.Some(ts_utf8), 0i64)
+    assert age.len() <= 10u64
+    assert age == "2026-12-"
+
+    // Multi-byte UTF-8 across byte 7 / byte 8 in short_flux_revision
+    let r1 = short_flux_revision("main@sha1:abcde🚀🚀🚀")
+    assert r1 == "main@abcde"
+    let r2 = short_flux_revision("main@sha256:abcdef🚀🚀🚀")
+    assert r2 == "main@abcdef"
+
+    // Multi-byte UTF-8 across byte 15 in format_image_tag digest
+    let tag = format_image_tag("nginx@sha256:abcdef🚀🚀🚀")
+    assert tag == "sha256:abcdef"
+}
+
+test "parse_k8s_quantity_milli overflow safety, dot rejection, and negative formatting" {
+    // Overflowing quantities must return None instead of trapping
+    assert parse_k8s_quantity_milli("9000Ti") is .None
+    assert parse_k8s_quantity_milli("99999999999999999") is .None
+
+    // Bare dots without digits must return None
+    assert parse_k8s_quantity_milli(".") is .None
+    assert parse_k8s_quantity_milli("-.") is .None
+    assert parse_k8s_quantity_milli("+.Gi") is .None
+
+    // Valid positive & negative values
+    assert parse_k8s_quantity_milli("500m") == .Some(500i64)
+    assert parse_k8s_quantity_milli("-500m") == .Some(-500i64)
+    assert parse_k8s_quantity_milli("-2") == .Some(-2000i64)
+
+    let (cpu_neg, sk_cpu) = format_quantity("-1500m", .Some("cpu"))
+    assert cpu_neg == "-1.5"
+    assert sk_cpu == SortKey.Num { val: -1500i64 }
+
+    let (mem_neg, sk_mem) = format_quantity("-512Mi", .Some("memory"))
+    assert mem_neg == "-512Mi"
+    assert sk_mem is SortKey.Num { .. }
+}
+
+test "parse_rfc3339_secs validates delimiters, ranges, and timezone offsets" {
+    let base = parse_rfc3339_secs("2026-12-23T10:00:00Z")
+    assert base is .Some(_)
+
+    // +02:00 at 12:00:00 equals 10:00:00Z
+    let plus2 = parse_rfc3339_secs("2026-12-23T12:00:00+02:00")
+    assert plus2 == base
+
+    // -05:00 at 05:00:00 equals 10:00:00Z
+    let minus5 = parse_rfc3339_secs("2026-12-23T05:00:00-05:00")
+    assert minus5 == base
+
+    // Fractional seconds with Z
+    let frac = parse_rfc3339_secs("2026-12-23T10:00:00.123456Z")
+    assert frac == base
+
+    // Invalid delimiters and out-of-range fields
+    assert parse_rfc3339_secs("2026/12/23T10:00:00Z") is .None
+    assert parse_rfc3339_secs("2026-12-23X10:00:00Z") is .None
+    assert parse_rfc3339_secs("2026-12-23T24:00:00Z") is .None
+    assert parse_rfc3339_secs("2026-12-23T10:60:00Z") is .None
+    assert parse_rfc3339_secs("2026-12-23T10:00:61Z") is .None
+    assert parse_rfc3339_secs("2026-12-23T10:00:00+25:00") is .None
+}
+
+test "project_object populates typed sort_keys, Job status/tones, ConfigMap binaryData, and Flux Ready=Unknown" {
+    let now = parse_rfc3339_secs("2026-12-23T11:00:00Z") ?? 0i64
+    let cat = default_catalog()
+
+    // 1. Pod typed sort_keys (READY, RESTARTS, AGE)
+    let pod_kind = resolve_resource(cat, "pods") ?? cat[0].clone()
+    let pod_obj = test_obj(
+        "v1", "Pod", .Some("default"), "web-1", .Some("2026-12-23T10:00:00Z"),
+        [
+            ("spec", "{\"nodeName\":\"n1\",\"containers\":[{\"name\":\"a\"},{\"name\":\"b\"}]}"),
+            ("status", "{\"phase\":\"Running\",\"podIP\":\"10.0.0.1\",\"containerStatuses\":[{\"name\":\"a\",\"ready\":true,\"restartCount\":12},{\"name\":\"b\",\"ready\":false,\"restartCount\":2}]}"),
+        ],
+    )
+    let pod_row = project_object(pod_kind, pod_obj, 0u64, false, now)
+    // Columns: NAME(0), READY(1), STATUS(2), RESTARTS(3), IP(4), NODE(5), AGE(6)
+    assert pod_row.sort_keys.len() == pod_row.cells.len()
+    assert pod_row.sort_keys[1] == SortKey.Num { val: 1i64 }
+    assert pod_row.sort_keys[3] == SortKey.Num { val: 14i64 }
+    let expected_ts = parse_rfc3339_secs("2026-12-23T10:00:00Z") ?? 0i64
+    assert pod_row.sort_keys[6] == SortKey.Num { val: expected_ts }
+
+    // 2. Failed Job renders Failed with CellTone.Danger (never green Active)
+    let job_kind = resolve_resource(cat, "jobs") ?? cat[0].clone()
+    let failed_job = test_obj(
+        "batch/v1", "Job", .Some("default"), "migrate-db", .Some("2026-12-23T10:00:00Z"),
+        [
+            ("spec", "{\"completions\":1}"),
+            ("status", "{\"failed\":2,\"conditions\":[{\"type\":\"Failed\",\"status\":\"True\",\"reason\":\"BackoffLimitExceeded\"}]}"),
+        ],
+    )
+    let fjob_row = project_object(job_kind, failed_job, 0u64, false, now)
+    // Columns: NAME(0), COMPLETIONS(1), STATUS(2), AGE(3)
+    assert fjob_row.cells[1] == "0/1"
+    assert fjob_row.cells[2] == "Failed"
+    assert fjob_row.tones[2] == CellTone.Danger
+    assert extract_generic_status(failed_job) != "Active"
+
+    // 3. Complete Job renders Complete with CellTone.Ok
+    let ok_job = test_obj(
+        "batch/v1", "Job", .Some("default"), "seed-db", .Some("2026-12-23T10:00:00Z"),
+        [
+            ("spec", "{\"completions\":1}"),
+            ("status", "{\"succeeded\":1,\"conditions\":[{\"type\":\"Complete\",\"status\":\"True\"}]}"),
+        ],
+    )
+    let ok_row = project_object(job_kind, ok_job, 0u64, false, now)
+    assert ok_row.cells[2] == "Complete"
+    assert ok_row.tones[2] == CellTone.Ok
+
+    // 4. ConfigMap DATA sums data + binaryData
+    let cm_kind = resolve_resource(cat, "cm") ?? cat[0].clone()
+    let cm_obj = test_obj(
+        "v1", "ConfigMap", .Some("default"), "mixed-cm", .Some("2026-12-23T10:00:00Z"),
+        [
+            ("data", "{\"a\":\"1\",\"b\":\"2\"}"),
+            ("binaryData", "{\"bin\":\"AA==\"}"),
+        ],
+    )
+    let cm_row = project_object(cm_kind, cm_obj, 0u64, false, now)
+    assert cm_row.cells[1] == "3"
+    assert cm_row.sort_keys[1] == SortKey.Num { val: 3i64 }
+
+    // 5. Flux Ready=Unknown renders "Unknown" with CellTone.Warn (not Danger "False")
+    let ks_kind = resolve_resource(cat, "ks") ?? cat[0].clone()
+    let ks_obj = test_obj(
+        "kustomize.toolkit.fluxcd.io/v1", "Kustomization", .Some("flux-system"), "app-sync", .Some("2026-12-23T10:00:00Z"),
+        [
+            ("spec", "{\"suspend\":false}"),
+            ("status", "{\"conditions\":[{\"type\":\"Ready\",\"status\":\"Unknown\",\"reason\":\"Progressing\",\"message\":\"Reconciling\"}]}"),
+        ],
+    )
+    let ks_row = project_object(ks_kind, ks_obj, 0u64, false, now)
+    assert ks_row.cells[1] == "Unknown"
+    assert ks_row.tones[1] == CellTone.Warn
+}
+
+test "format_object_describe masks Secret data with sorted keys and sorts labels/annotations" {
+    let sec = test_obj(
+        "v1", "Secret", .Some("payments"), "db-creds", .Some("2026-12-23T10:00:00Z"),
+        [
+            ("type", "\"Opaque\""),
+            ("data", "{\"z_token\":\"c2VjcmV0\",\"a_user\":\"YWRtaW4=\"}"),
+        ],
+        [("z-lbl", "2"), ("a-lbl", "1")],
+        [("z-ann", "two"), ("a-ann", "one")],
+    )
+    let lines = format_object_describe(sec, [])
+    let joined = std.text.join(lines, "\n")
+    assert joined.contains("Type:         Opaque")
+    assert joined.contains("  a_user: 5 bytes (base64, press 'x' to decode)")
+    assert joined.contains("  z_token: 6 bytes (base64, press 'x' to decode)")
+    // Plaintext must NOT appear in describe output
+    assert !joined.contains("admin")
+    assert !joined.contains("secret")
+
+    // Verify deterministic sorting of labels and data keys
+    let pos_a_lbl = (try joined.find("  a-lbl=1")).ok() ?? 9999u64
+    let pos_z_lbl = (try joined.find("  z-lbl=2")).ok() ?? 0u64
+    assert pos_a_lbl < pos_z_lbl
+
+    let pos_a_key = (try joined.find("  a_user:")).ok() ?? 9999u64
+    let pos_z_key = (try joined.find("  z_token:")).ok() ?? 0u64
+    assert pos_a_key < pos_z_key
+}
+
+test "DemoCluster.scale preserves spec.selector and toggle_suspend inserts missing suspend" {
+    let demo = DemoCluster.default()
+    let scaled = demo.scale("deployments", "default", "api-gateway", 2i64)
+    assert scaled == .Some(5i64)
+
+    let deps = demo.list("deployments", .Some("default"))
+    assert !deps.is_empty()
+    let sp = parse_obj_field(deps[0], "spec")
+    assert sp is .Some(sv)
+        && json_i64(sv, "replicas") == .Some(5i64)
+        && sv.get_view("selector").is_some()
+        && sv.get_view("strategy").is_some()
+
+    // toggle_suspend on an object whose spec lacks "suspend" inserts "suspend":true
+    let raw_ks = test_obj(
+        "kustomize.toolkit.fluxcd.io/v1", "Kustomization", .Some("flux-system"), "no-susp-field", .None,
+        [("spec", "{\"interval\":\"5m\"}")],
+    )
+    let existing_ks = demo.list("kustomizations", .None)
+    existing_ks.push(raw_ks)
+    demo.objects.insert("kustomizations", move existing_ks)
+
+    let res = demo.toggle_suspend("kustomizations", "flux-system", "no-susp-field")
+    assert res == .Some(true)
+    let after_ks = demo.list("kustomizations", .Some("flux-system"))
+    let found_susp = for i in 0u64..after_ks.len() {
+        if after_ks[i].metadata.name == .Some("no-susp-field") {
+            if parse_obj_field(after_ks[i], "spec") is .Some(sv) {
+                break (json_bool(sv, "suspend") ?? false) && (json_str(sv, "interval") == .Some("5m"))
+            }
+        }
+    } else {
+        false
+    }
+    assert found_susp
+
+    // tls-wildcard demo secret decodes cleanly
+    let secs = demo.list("secrets", .Some("default"))
+    assert !secs.is_empty()
+    let tls_data = parse_obj_field(secs[0], "data")
+    assert tls_data is .Some(dv)
+        && base64_decode_bytes(json_str(dv, "tls.crt") ?? "").is_some()
+        && base64_decode_bytes(json_str(dv, "tls.key") ?? "").is_some()
+}
+
+test "theme split_theme_and_appearance and canonical_theme_id alignment" {
+    assert split_theme_and_appearance("alucard") == ("dracula", .Some(AppearanceMode.Light))
+    assert split_theme_and_appearance("one-dark") == ("one-dark", .Some(AppearanceMode.Dark))
+    assert split_theme_and_appearance("everforest-dark") == ("everforest", .Some(AppearanceMode.Dark))
+    assert split_theme_and_appearance("kanagawa-wave") == ("kanagawa", .Some(AppearanceMode.Dark))
+    assert canonical_theme_id("tokyonight-day") == "tokyo-night"
+    assert canonical_theme_id("rosepine-dawn") == "rose-pine"
+    assert canonical_theme_id("onelight") == "one-dark"
+}
+
+test "catalog colliding plurals, builtins, and short names" {
+    let cat = default_catalog()
+    // Argo Application short names include app / apps
+    assert resolve_resource(cat, "app") is .Some(r) && r.api_resource.kind == "Application"
+    assert resolve_resource(cat, "hpa") is .Some(r) && r.api_resource.kind == "HorizontalPodAutoscaler"
+    assert resolve_resource(cat, "pv") is .Some(r) && r.api_resource.kind == "PersistentVolume"
+    assert resolve_resource(cat, "sa") is .Some(r) && r.api_resource.kind == "ServiceAccount"
+    assert resolve_resource(cat, "pdb") is .Some(r) && r.api_resource.kind == "PodDisruptionBudget"
+
+    // Colliding plural in rank_palette emits display_name() (`plural.group`)
+    cat.push(ResourceKind {
+        api_resource: kube.ApiResource.new("cert-manager.io", "v1", "Certificate", "certificates", kube.Scope.Namespaced),
+        singular: "certificate",
+        short_names: ["cert"],
+        category: "crd",
+        is_crd: true,
+    })
+    cat.push(ResourceKind {
+        api_resource: kube.ApiResource.new("acme.example.com", "v1", "Certificate", "certificates", kube.Scope.Namespaced),
+        singular: "certificate",
+        short_names: [],
+        category: "crd",
+        is_crd: true,
+    })
+    let ranked = rank_palette(cat, "certificates", 10)
+    let saw_cm = for i in 0u64..ranked.len() {
+        if ranked[i].command == "certificates.cert-manager.io" { break true }
+    } else {
+        false
+    }
+    let saw_acme = for i in 0u64..ranked.len() {
+        if ranked[i].command == "certificates.acme.example.com" { break true }
+    } else {
+        false
+    }
+    assert saw_cm && saw_acme
+
+    // New builtin commands appear in palette
+    let light_res = rank_palette(cat, "light", 5)
+    assert !light_res.is_empty() && light_res[0].command == "light"
+}

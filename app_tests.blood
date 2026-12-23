@@ -1,0 +1,1531 @@
+namespace bloody_k8s
+
+priv fn send_key(mut app: tui.TestApp<Msg>, mut st: AppState, code: u32, mods: u8 = 0u8) -> tui.Action {
+    let ev = terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+    let routed = app.press(code, mods)
+    if routed is .Some(_) {
+        // Still allow direct event handling in tests when no click target matched
+        handle_event(mut st, ev, [])
+    } else {
+        handle_event(mut st, ev, [])
+    }
+}
+
+test "links kube-blood and resolves Pod ApiResource" {
+    assert banner().contains("kube-blood")
+    let pod_ar = kube.core.v1.Pod.api_resource()
+    assert pod_ar.url_path(.Some("default")) == "/api/v1/namespaces/default/pods"
+}
+
+test "CLI flag parser handles demo, readonly, context, namespace, resource, all-namespaces, and errors" {
+    let opts = parse_cli_args(["--demo", "-R", "-n", "payments", "-r", "deploy", "-c", "prod"])
+    assert opts.error.is_none()
+    assert opts.demo
+    assert opts.read_only
+    assert !opts.all_namespaces
+    assert opts.r#namespace == .Some("payments")
+    assert opts.resource == .Some("deploy")
+    assert opts.context == .Some("prod")
+
+    let opts_all = parse_cli_args(["-n", "payments", "-A"])
+    assert opts_all.error.is_none()
+    assert opts_all.all_namespaces
+    assert opts_all.r#namespace.is_none()
+
+    let bad_flag = parse_cli_args(["--bogus"])
+    assert bad_flag.error is .Some(e) && e.contains("Unknown option")
+
+    let missing_val = parse_cli_args(["-n"])
+    assert missing_val.error is .Some(e) && e.contains("Missing value")
+}
+
+test "catalog resolves core aliases, GitOps CRDs, and merged discovery CRDs" {
+    let cat = default_catalog()
+    let po = resolve_resource(cat, "po")
+    assert po is .Some(r) && r.api_resource.kind == "Pod"
+
+    let ks = resolve_resource(cat, "ks")
+    assert ks is .Some(r) && r.api_resource.kind == "Kustomization" && r.is_gitops()
+
+    // Merge a custom CRD from Discovery
+    let crd_ar = kube.ApiResource.new("acme.io", "v1", "Widget", "widgets", kube.Scope.Namespaced)
+    let disc = kube.Discovery {
+        groups: [
+            kube.DiscoveredGroup {
+                name: "acme.io",
+                preferred_version: "v1",
+                versions: ["v1"],
+                resources: [
+                    kube.DiscoveredResource {
+                        api_resource: crd_ar,
+                        singular_name: "widget",
+                        short_names: ["wg"],
+                        verbs: ["get", "list", "watch", "delete"],
+                    },
+                ],
+            },
+        ],
+    }
+    merge_discovery(mut cat, disc)
+    let wg = resolve_resource(cat, "wg")
+    assert wg is .Some(r) && r.api_resource.kind == "Widget" && r.is_crd
+
+    // Fuzzy command palette ranks "dep" -> deployments first
+    let ranked = rank_palette(cat, "deploy", 5)
+    assert !ranked.is_empty()
+    assert ranked[0].command == "deployments"
+}
+
+test "generic DynamicObject pipeline projects Pods, Deployments, Nodes, GitOps, and unknown CRDs" {
+    let demo = DemoCluster.default()
+    let cat = default_catalog()
+
+    // Pods
+    let pod_kind = resolve_resource(cat, "po") ?? cat[0].clone()
+    let pods = demo.list("pods", .None)
+    assert pods.len() == 6
+    let crash_row = project_object(pod_kind, pods[1], 1, true, demo.now_secs)
+    assert crash_row.name == "checkout-worker-6d4c9f-m8q2l"
+    assert crash_row.cells[3] == "CrashLoopBackOff"
+    assert crash_row.tones[3] == CellTone.Danger
+
+    // Unknown CRD falls back to generic NAME / STATUS / AGE pipeline
+    let crd_kind = ResourceKind {
+        api_resource: kube.ApiResource.new("acme.io", "v1", "Widget", "widgets", kube.Scope.Namespaced),
+        singular: "widget",
+        short_names: ["wg"],
+        category: "crd",
+        is_crd: true,
+    }
+    let crd_obj = kube.DynamicObject.new("blue-widget", crd_kind.api_resource)
+        .within("default")
+        .with_field("status", "{\"phase\":\"Synced\"}")
+    let crd_row = project_object(crd_kind, crd_obj, 0, true, demo.now_secs)
+    assert crd_row.cells[1] == "blue-widget"
+    assert crd_row.cells[2] == "Synced"
+    assert crd_row.tones[2] == CellTone.Ok
+}
+
+test "deterministic Incident Diagnostics detects OOMKilled CrashLoopBackOff, Unschedulable, Degraded Deployment, and Healthy Pod" {
+    let demo = DemoCluster.default()
+    let cat = default_catalog()
+    let events = demo.list("events", .None)
+
+    let pod_kind = resolve_resource(cat, "po") ?? cat[0].clone()
+    let pods = demo.list("pods", .None)
+
+    // Healthy pod
+    let healthy_rep = diagnose_object(pod_kind, pods[0], events)
+    assert healthy_rep.health == Health.Healthy
+    assert healthy_rep.findings.is_empty()
+
+    // CrashLoopBackOff + OOMKilled + Warning events
+    let oom_rep = diagnose_object(pod_kind, pods[1], events)
+    assert oom_rep.health == Health.Failing
+    assert oom_rep.findings.len() >= 2
+    assert !oom_rep.warning_events.is_empty()
+
+    // Unschedulable pod
+    let unsched_rep = diagnose_object(pod_kind, pods[3], events)
+    assert unsched_rep.health == Health.Failing
+
+    // Degraded Deployment
+    let dep_kind = resolve_resource(cat, "deploy") ?? cat[0].clone()
+    let deps = demo.list("deployments", .None)
+    let dep_rep = diagnose_object(dep_kind, deps[1], events)
+    assert dep_rep.health == Health.Failing
+    assert dep_rep.findings.len() >= 2
+
+    // Node with MemoryPressure
+    let node_kind = resolve_resource(cat, "no") ?? cat[0].clone()
+    let nodes = demo.list("nodes", .None)
+    let node_rep = diagnose_object(node_kind, nodes[2], events)
+    assert node_rep.health == Health.Degraded
+}
+
+test "headless TUI renders demo cluster, navigates, filters, runs command palette, and opens Diagnostics (X)" {
+    let app = tui.TestApp.new<Msg>(120u16, 34u16)
+    let st = AppState.new(true, false, .None, .None, "", 0)
+
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("bloody-k8s")
+    assert app.contains("api-gateway-7f9b8c-x2k9p")
+    assert app.contains("CrashLoopBackOff")
+
+    // Move down to checkout-worker and press 'X' for Incident Diagnostics
+    let _ = send_key(mut app, mut st, 'j')
+    let _ = send_key(mut app, mut st, 'X')
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert st.view_mode == ViewMode.Diagnostics
+    assert app.contains("FAILING")
+    assert app.contains("OOMKilled")
+
+    // Press 'l' to inspect logs for the crashing pod
+    let _ = send_key(mut app, mut st, 'l')
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert st.view_mode == ViewMode.Logs
+    assert app.contains("out of memory")
+
+    // Esc back to table, filter with '/'
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert st.view_mode == ViewMode.Table
+    let _ = send_key(mut app, mut st, '/')
+    let _ = send_key(mut app, mut st, 'l')
+    let _ = send_key(mut app, mut st, 'e')
+    let _ = send_key(mut app, mut st, 'd')
+    let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+    assert st.rows.len() == 1
+    assert st.rows[0].name == "ledger-sync-5b7a1d-9p4rv"
+
+    // Open command palette ':' and switch to Flux Kustomizations ('ks')
+    let _ = send_key(mut app, mut st, ':')
+    let _ = send_key(mut app, mut st, 'k')
+    let _ = send_key(mut app, mut st, 's')
+    let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert st.active_kind.api_resource.kind == "Kustomization"
+    assert app.contains("payments-prod")
+}
+
+test "read-only guardrail blocks all mutations and read_only_locked prevents :ro unlock; write mode allows bulk delete" {
+    let app = tui.TestApp.new<Msg>(120u16, 34u16)
+    let ro = AppState.new(true, true, .None, .Some("deploy"), "", 0)
+    ro.read_only_locked = true
+
+    let _ = app.draw { mut v => draw_app(mut ro, mut v) }
+    assert app.contains("[READ-ONLY]")
+
+    // Attempt delete (Delete and Ctrl+X) in read-only mode -> blocked
+    let _ = send_key(mut app, mut ro, terminal.KEY_DELETE)
+    assert ro.overlay == OverlayMode.None
+    assert ro.toast is .Some(t) && t.text.contains("read-only")
+
+    let _ = send_ctrl_key(mut app, mut ro, 'x')
+    assert ro.overlay == OverlayMode.None
+    assert ro.toast is .Some(t) && t.text.contains("read-only")
+
+    // Attempt scale ('+' and '-') in read-only mode -> blocked
+    let _ = send_key(mut app, mut ro, '+')
+    assert ro.toast is .Some(t) && t.text.contains("read-only")
+    let _ = send_key(mut app, mut ro, '-')
+    assert ro.toast is .Some(t) && t.text.contains("read-only")
+
+    // Attempt rollout restart ('o' and :restart) in read-only mode -> blocked
+    let _ = send_key(mut app, mut ro, 'o')
+    assert ro.toast is .Some(t) && t.text.contains("rollout restart blocked")
+    let _ = ro.run_command("restart")
+    assert ro.toast is .Some(t) && t.text.contains("rollout restart blocked")
+
+    // Attempt GitOps toggle ('t') and Flux reconcile ('a', 'A') in read-only mode -> blocked
+    let _ = ro.run_command("ks")
+    let _ = send_key(mut app, mut ro, 't')
+    assert ro.toast is .Some(t) && t.text.contains("read-only")
+    let _ = send_key(mut app, mut ro, 'a')
+    assert ro.toast is .Some(t) && t.text.contains("read-only")
+    let _ = send_key(mut app, mut ro, 'A')
+    assert ro.toast is .Some(t) && t.text.contains("read-only")
+
+    // CLI --readonly lock prevents :ro / :readonly from disabling read-only mode
+    let _ = ro.run_command("ro")
+    assert ro.read_only
+    assert ro.toast is .Some(t) && t.text.contains("locked by --readonly")
+
+    // Write mode: mark two pods with Space and bulk delete with confirmation
+    let rw = AppState.new(true, false, .None, .Some("pods"), "", 0)
+    assert rw.rows.len() == 6
+    let _ = send_key(mut app, mut rw, ' ')
+    let _ = send_key(mut app, mut rw, 'j')
+    let _ = send_key(mut app, mut rw, ' ')
+    assert rw.selected_uids.len() == 2
+
+    let _ = send_key(mut app, mut rw, terminal.KEY_DELETE)
+    assert rw.overlay == OverlayMode.ConfirmDelete
+    let _ = app.draw { mut v => draw_app(mut rw, mut v) }
+    assert app.contains("Confirm Deletion")
+
+    let _ = send_key(mut app, mut rw, 'y')
+    assert rw.overlay == OverlayMode.None
+    assert rw.rows.len() == 4
+}
+
+test "Aggregated Discovery parsing, instant resource cache, and disk snapshot safety" {
+    // 2-request Aggregated Discovery v2 parser
+    let agg_json = "{\"kind\":\"APIGroupDiscoveryList\",\"items\":[{\"metadata\":{\"name\":\"cert-manager.io\"},\"versions\":[{\"version\":\"v1\",\"resources\":[{\"resource\":\"certificates\",\"singularResource\":\"certificate\",\"scope\":\"Namespaced\",\"verbs\":[\"get\",\"list\",\"watch\"],\"shortNames\":[\"cert\",\"certs\"],\"responseKind\":{\"kind\":\"Certificate\"}}]}]}]}"
+    let parsed = parse_aggregated_discovery_json(agg_json)
+    assert parsed is .Some(groups) && groups.len() == 1
+    if parsed is .Some(groups) {
+        let cat = default_catalog()
+        merge_discovery(mut cat, kube.Discovery { groups })
+        let cert = resolve_resource(cat, "cert")
+        assert cert is .Some(r) && r.api_resource.kind == "Certificate" && r.is_crd
+    }
+
+    // Instant resource cache hit serves cached items in 0ms without blanking to loading=true
+    let st = AppState.new(false, false, .None, .Some("pods"), "lab", 0)
+    assert st.loading
+    let demo = DemoCluster.default()
+    let pods = demo.list("pods", .None)
+    let _ = handle_msg(mut st, Msg.Backend {
+        reply: BackendReply.Listed {
+            plural: "pods",
+            cache_key: resource_cache_key("pods", .None),
+            gen: st.list_gen,
+            prewarm: false,
+            append: false,
+            done: false,
+            elapsed_ms: 9,
+            items: pods.slice(0, 3),
+        },
+    })
+    assert st.loading
+    assert st.rows.len() == 3
+    let _ = handle_msg(mut st, Msg.Backend {
+        reply: BackendReply.Listed {
+            plural: "pods",
+            cache_key: resource_cache_key("pods", .None),
+            gen: st.list_gen,
+            prewarm: false,
+            append: true,
+            done: true,
+            elapsed_ms: 8,
+            items: pods.slice(3, 6),
+        },
+    })
+    assert !st.loading
+    assert st.rows.len() == 6
+    assert st.last_fetch_ms == .Some(8)
+    // Switching to uncached deployments clears stale pod rows immediately (cache-miss safety!)
+    let dep_kind = resolve_resource(st.catalog, "deploy") ?? st.catalog[0].clone()
+    let pod_kind = resolve_resource(st.catalog, "pods") ?? st.catalog[0].clone()
+    st.switch_kind(dep_kind)
+    assert st.loading
+    assert st.rows.is_empty()
+    assert st.objects.is_empty()
+    // Switching back to pods hits cache immediately (loading stays false!)
+    st.switch_kind(pod_kind)
+    assert !st.loading
+    assert st.rows.len() == 6
+
+    // Single-pass Cursor Table parser for Secrets (zero base64 payload over the wire!)
+    let tbl_json = "{\"kind\":\"Table\",\"columnDefinitions\":[{\"name\":\"Name\"},{\"name\":\"Type\"},{\"name\":\"Data\"},{\"name\":\"Age\"}],\"rows\":[{\"cells\":[\"helm-release-v1\",\"helm.sh/release.v1\",1,\"4d\"],\"object\":{\"metadata\":{\"name\":\"helm-release-v1\",\"namespace\":\"payments\",\"uid\":\"sec-99\"}}}]}"
+    let sec_ar = kube.ApiResource.new("", "v1", "Secret", "secrets", kube.Scope.Namespaced)
+    let cur_tbl = parse_table_fast_cursor(std.bytes.of_str(tbl_json).view_of(), sec_ar, true)
+    assert cur_tbl is .Some(ft) && ft.rows.len() == 1 && ft.col_titles.len() == 5
+
+    // Disk snapshot safety: never persists Secrets, hydrates Pods cleanly
+    assert sanitize_context_dir("admin@lab/prod") == "admin_lab_prod"
+    let sec_st = AppState.new(false, false, .None, .Some("secrets"), "lab", 0)
+    sec_st.all_rows = st.all_rows.clone()
+    assert snapshot_from_state(sec_st).is_none()
+    let pod_snap = snapshot_from_state(st)
+    assert pod_snap is .Some(sn) && sn.rows.len() == 6
+    if pod_snap is .Some(sn) {
+        let fresh = AppState.new(false, false, .None, .Some("pods"), "lab", 0)
+        assert fresh.loading
+        assert hydrate_state_from_snapshot(mut fresh, sn)
+        assert !fresh.loading && fresh.rows.len() == 6
+    }
+}
+
+test "Charm palette adapts across color depths and Relations hotkey (R) discovers and jumps to linked resources" {
+    // Charm theme adapts cleanly across all ColorDepths
+    let tc = build_palette(terminal.ColorDepth.Truecolor, "charm", false, Map.new())
+    let c256 = build_palette(terminal.ColorDepth.C256, "charm", false, Map.new())
+    let c16 = build_palette(terminal.ColorDepth.C16, "charm", false, Map.new())
+    let mono = build_palette(terminal.ColorDepth.Mono, "charm", false, Map.new())
+    assert tc.brand_bg != mono.brand_bg
+    assert c256.pink != mono.pink
+    assert c16.mint != mono.mint
+
+    // Headless TUI test: open Relations ('R') on checkout-worker pod
+    let app = tui.TestApp.new<Msg>(120u16, 36u16)
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+
+    // Move to checkout-worker-6d4c9f-m8q2l and press 'R'
+    let _ = send_key(mut app, mut st, 'j')
+    let _ = send_key(mut app, mut st, 'R')
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert st.view_mode == ViewMode.Relations
+    assert st.relations is .Some(rels) && rels.items.len() >= 5
+    // Verify linked Owner, Node, Service, ConfigMap, Secret, and Flux Kustomization appear
+    assert app.contains("checkout-worker-6d4c9f")
+    assert app.contains("worker-east-2")
+    assert app.contains("checkout-svc")
+    assert app.contains("stripe-routes")
+    assert app.contains("db-credentials")
+    assert app.contains("payments-prod")
+
+    // Navigate to the Node relation and press Enter to jump directly to Nodes!
+    let node_idx: Option<u64> = .None
+    if st.relations is .Some(rels) {
+        for i in 0u64..rels.items.len() {
+            if rels.items[i].kind == "Node" && rels.items[i].name == "worker-east-2" {
+                node_idx = .Some(i)
+                break
+            }
+        }
+    }
+    assert node_idx.is_some()
+    if node_idx is .Some(target_i) {
+        for _ in 0u64..target_i {
+            let _ = send_key(mut app, mut st, 'j')
+        }
+        assert st.relations_cursor == target_i
+        let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+        assert st.view_mode == ViewMode.Table
+        assert st.active_kind.api_resource.kind == "Node"
+        assert st.selected_row() is .Some(r) && r.name == "worker-east-2"
+    }
+}
+
+test "theme system presets, hex overrides, config round-trip, and live ThemePicker (T)" {
+    // Hex RGB parser & custom overrides
+    assert parse_hex_rgb("#7D56F4") == .Some(0x7D56F4u32)
+    assert parse_hex_rgb("50fa7b") == .Some(0x50FA7Bu32)
+    assert parse_hex_rgb("#zzzzzz").is_none()
+
+    let overrides: Map<str, str> = Map.new()
+    overrides.insert("sunken", "#050508")
+    let custom = build_palette(terminal.ColorDepth.Truecolor, "catppuccin", false, overrides)
+    assert custom.subtle_bg == tui.Color.hex(0x050508)
+    let nord = build_palette(terminal.ColorDepth.Truecolor, "nord", false, Map.new())
+    assert nord.brand_bg != custom.brand_bg
+
+    // Light & Dark paired palettes + system COLORFGBG detection
+    let latte = build_palette(terminal.ColorDepth.Truecolor, "catppuccin", true, Map.new())
+    assert latte.theme.mode is ui.tokens.Theme.Light
+    assert latte.theme.base == tui.Color.hex(0xEFF1F5)
+    assert latte.theme.text.foreground == tui.Color.hex(0x4C4F69)
+    let charm_light = build_palette(terminal.ColorDepth.Truecolor, "charm", true, Map.new())
+    assert charm_light.theme.mode is ui.tokens.Theme.Light
+    assert parse_colorfgbg_is_light("0;15") == .Some(true)
+    assert parse_colorfgbg_is_light("15;0") == .Some(false)
+
+    // CLI --theme, --light, --config flags
+    let opts = parse_cli_args(["--theme", "tokyo-night", "--light", "--config", "/tmp/my-cfg.json"])
+    assert opts.theme == .Some("tokyo-night")
+    assert opts.appearance == .Some("light")
+    assert opts.config_path == .Some("/tmp/my-cfg.json")
+
+    // Persistent config save & load round-trip in MemFs
+    provide { std.sys.MemFs } {
+        let cfg = AppConfig {
+            theme: "dracula",
+            appearance: "auto",
+            read_only: true,
+            default_namespace: .Some("payments"),
+            default_resource: .Some("deployments"),
+            custom_colors: overrides,
+        }
+        assert save_config_to_path("/cfg/bloody-k8s/config.json", cfg)
+        let loaded = load_config_from_path("/cfg/bloody-k8s/config.json")
+        assert loaded.theme == "dracula"
+        assert loaded.appearance == "auto"
+        assert loaded.read_only
+        assert loaded.default_namespace == .Some("payments")
+        assert loaded.default_resource == .Some("deployments")
+        assert loaded.custom_colors.get_cloned("sunken") == .Some("#050508")
+    }
+
+    // Headless TUI ThemePicker ('T'): live preview on j/k, Tab cycles Auto/Dark/Light, live Event.Background tracks system
+    let app = tui.TestApp.new<Msg>(120u16, 36u16)
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+    assert st.theme_name == "charm"
+    assert st.appearance == AppearanceMode.Auto
+    assert !st.is_light()
+
+    // Simulate OS/terminal switching to Light Mode via DEC 2031 / OSC 11 Event.Background
+    let act = handle_event(mut st, terminal.Event.Background { light: true, rgb: .None }, [])
+    assert act is tui.Action.Redraw
+    assert st.system_is_light
+    assert st.is_light()
+
+    let _ = send_key(mut app, mut st, 'T')
+    assert st.overlay == OverlayMode.ThemePicker
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("Catppuccin")
+    assert app.contains("Tokyo Night")
+
+    // Down once previews catppuccin + Tab switches Auto -> Dark; Esc reverts both!
+    let _ = send_key(mut app, mut st, 'j')
+    let _ = send_key(mut app, mut st, terminal.KEY_TAB)
+    assert st.theme_name == "catppuccin"
+    assert st.appearance == AppearanceMode.Dark
+    assert !st.is_light()
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert st.overlay == OverlayMode.None
+    assert st.theme_name == "charm"
+    assert st.appearance == AppearanceMode.Auto
+    assert st.is_light()
+    assert !st.config_dirty
+
+    // Re-open, move down twice to tokyo-night, press Enter to confirm
+    let _ = send_key(mut app, mut st, 'T')
+    let _ = send_key(mut app, mut st, 'j')
+    let _ = send_key(mut app, mut st, 'j')
+    let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+    assert st.overlay == OverlayMode.None
+    assert st.theme_name == "tokyo-night"
+    assert st.config_dirty
+    assert st.toast.is_some()
+    // Next navigation key immediately dismisses the transient toast
+    let _ = send_key(mut app, mut st, 'j')
+    assert st.toast.is_none()
+}
+
+test "format_object_manifest renders YAML instead of JSON" {
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+    let obj_opt = st.selected_object()
+    assert obj_opt.is_some()
+    if obj_opt is .Some(obj) {
+        let lines = format_object_manifest(obj)
+        assert lines.len() > 0
+        let first = lines[0]
+        assert !first.starts_with("{")
+        let joined = std.text.join(lines, "\n")
+        assert joined.contains("apiVersion:")
+        assert joined.contains("kind:")
+        assert joined.contains("metadata:")
+    }
+}
+
+test "logs view supports live filtering, Find/Highlight mode with n/N, level filters, case toggle, and two-stage Esc" {
+    let app = tui.TestApp.new<Msg>(120u16, 34u16)
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+
+    // Pre-populate a table filter to ensure logs filtering never clobbers it
+    st.filter_query = "checkout"
+    st.rebuild_rows()
+    assert st.rows.len() == 1
+
+    // Open logs for checkout-worker (has INFO, WARN, ERROR/OOMKilled lines)
+    let _ = send_key(mut app, mut st, 'l')
+    assert st.view_mode == ViewMode.Logs
+    assert st.detail_lines.len() >= 4
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("lines")
+
+    // Replace with deterministic synthetic lines for exact count assertions
+    st.detail_lines = [
+        "2026-12-23T12:00:01Z INFO  server started on :8080",
+        "2026-12-23T12:00:02Z WARN  retry attempt 1 for db pool",
+        "2026-12-23T12:00:03Z ERROR connection timeout to db",
+        "2026-12-23T12:00:04Z INFO  health check ok",
+        "2026-12-23T12:00:05Z FATAL db unreachable; exiting",
+    ]
+    st.rebuild_detail_matches()
+
+    // 1. Live substring filter '/' (case-insensitive)
+    let _ = send_key(mut app, mut st, '/')
+    assert st.overlay == OverlayMode.DetailFilter
+    let _ = send_key(mut app, mut st, 'd')
+    let _ = send_key(mut app, mut st, 'b')
+    assert st.detail_filter_query == "db"
+    assert st.detail_filtered_indices.len() == 3
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("3/5")
+
+    // Apply with Enter
+    let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+    assert st.overlay == OverlayMode.None
+    assert st.detail_visible_count() == 3
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("FILTER")
+    assert app.contains("3/5 lines")
+
+    // 2. Toggle to Find/Highlight mode with 'f' and jump matches with 'n' / 'N'
+    let _ = send_key(mut app, mut st, 'f')
+    assert !st.detail_filter_mode
+    assert st.detail_visible_count() == 5
+    assert st.detail_match_cursor == 0
+    let _ = send_key(mut app, mut st, 'n')
+    assert st.detail_match_cursor == 1
+    let _ = send_key(mut app, mut st, 'n')
+    assert st.detail_match_cursor == 2
+    // Wrap around forward
+    let _ = send_key(mut app, mut st, 'n')
+    assert st.detail_match_cursor == 0
+    // Wrap around backward
+    let _ = send_key(mut app, mut st, 'N')
+    assert st.detail_match_cursor == 2
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("FIND")
+    assert app.contains("match 3/3")
+
+    // 3. Toggle back to Filter mode and combine with level filter ('e' = ERROR/FATAL)
+    let _ = send_key(mut app, mut st, 'f')
+    assert st.detail_filter_mode
+    let _ = send_key(mut app, mut st, 'e')
+    assert st.log_level_filter == LogLevelFilter.Error
+    assert st.detail_filtered_indices.len() == 2
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("ERROR")
+    assert app.contains("2/5 lines")
+
+    // Switch to WARN+ ('w') -> WARN + ERROR + FATAL all contain "db"
+    let _ = send_key(mut app, mut st, 'w')
+    assert st.log_level_filter == LogLevelFilter.Warn
+    assert st.detail_filtered_indices.len() == 3
+
+    // Reset level filter ('a')
+    let _ = send_key(mut app, mut st, 'a')
+    assert st.log_level_filter == LogLevelFilter.All
+
+    // 4. Case-sensitivity toggle ('i')
+    let _ = send_key(mut app, mut st, '/')
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert st.detail_filter_query == ""
+    let _ = send_key(mut app, mut st, '/')
+    let _ = send_key(mut app, mut st, 'D')
+    let _ = send_key(mut app, mut st, 'B')
+    let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+    // Case-insensitive matches all 3 lowercase "db" lines
+    assert st.detail_filtered_indices.len() == 3
+    let _ = send_key(mut app, mut st, 'i')
+    assert st.detail_case_sensitive
+    assert st.detail_filtered_indices.len() == 0
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("No lines match")
+
+    // 5. Two-stage Esc: first clears log filter (stays in Logs), second returns to Table
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert st.view_mode == ViewMode.Logs
+    assert !st.detail_has_active_filter()
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert st.view_mode == ViewMode.Table
+    // Table filter was preserved!
+    assert st.filter_query == "checkout"
+    assert st.rows.len() == 1
+}
+
+test "line_match_ranges finds non-overlapping ASCII case-insensitive ranges" {
+    let r1 = line_match_ranges("Error: error in ERROR handler", "error", false)
+    assert r1.len() == 3
+    assert r1[0] == (0u64, 5u64)
+    assert r1[1] == (7u64, 12u64)
+    assert r1[2] == (16u64, 21u64)
+
+    let r2 = line_match_ranges("Error: error in ERROR handler", "ERROR", true)
+    assert r2.len() == 1
+    assert r2[0] == (16u64, 21u64)
+}
+
+test "Flux CD catalog, force reconcile ('a'), DAG relations (sourceRef/dependsOn/inventory), and drift diagnostics" {
+    let app = tui.TestApp.new<Msg>(120u16, 34u16)
+    let st = AppState.new(true, false, .None, .Some("ks"), "", 0)
+
+    assert st.active_kind.is_flux()
+    assert st.rows.len() == 2
+    // Verify rich Flux columns render
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("REVISION")
+    assert app.contains("SOURCE")
+    assert app.contains("reconcile")
+
+    // Catalog resolves Flux source CRDs and native Helm
+    assert resolve_resource(st.catalog, "gr") is .Some(gr) && gr.is_flux_source()
+    assert resolve_resource(st.catalog, "oci") is .Some(oci) && oci.api_resource.kind == "OCIRepository"
+    assert resolve_resource(st.catalog, "helmrepo") is .Some(hrp) && hrp.api_resource.kind == "HelmRepository"
+    assert resolve_resource(st.catalog, "helm") is .Some(hlm) && hlm.is_helm()
+
+    // Force reconcile on cluster-apps transitions READY -> Reconciling
+    let _ = send_key(mut app, mut st, 'a')
+    assert st.toast is .Some(t) && t.text.contains("Reconciliation requested")
+    assert st.rows[0].cells[2] == "Reconciling"
+
+    // Diagnostics on payments-prod detects suspended + revision drift + Ready=False
+    let _ = send_key(mut app, mut st, 'j')
+    let _ = send_key(mut app, mut st, 'X')
+    let .Some(rep) = st.incident else { assert false; return }
+    assert rep.health == Health.Failing
+    assert rep.findings.len() >= 3
+
+    // Relations graph on payments-prod includes sourceRef (payments-repo) and dependsOn (cluster-apps)
+    let _ = send_key(mut app, mut st, 'R')
+    let .Some(rels) = st.relations else { assert false; return }
+    let found_source = false
+    let found_dep = false
+    for i in 0u64..rels.items.len() {
+        if rels.items[i].name == "payments-repo" && rels.items[i].relation == "source" {
+            found_source = true
+        }
+        if rels.items[i].name == "cluster-apps" && rels.items[i].relation == "depends on" {
+            found_dep = true
+        }
+    }
+    assert found_source
+    assert found_dep
+}
+
+test "native Helm v3 releases group Secrets with history, project columns, and diagnose failed release" {
+    let sec_ar = kube.ApiResource.new("", "v1", "Secret", "secrets", kube.Scope.Namespaced)
+    let s1 = kube.DynamicObject.new("sh.helm.release.v1.web.v1", sec_ar).within("default")
+    let m1 = s1.metadata
+    m1.labels.insert("owner", "helm")
+    m1.labels.insert("name", "web")
+    m1.labels.insert("version", "1")
+    m1.labels.insert("status", "superseded")
+    s1.metadata = m1
+
+    let s2 = kube.DynamicObject.new("sh.helm.release.v1.web.v2", sec_ar).within("default")
+    let m2 = s2.metadata
+    m2.labels.insert("owner", "helm")
+    m2.labels.insert("name", "web")
+    m2.labels.insert("version", "2")
+    m2.labels.insert("status", "failed")
+    s2.metadata = m2
+
+    let rels = helm_releases_from_secrets([s1, s2])
+    assert rels.len() == 1
+    assert (rels[0].metadata.name ?? "") == "web"
+
+    let helm_kind = resolve_resource(default_catalog(), "helm") ?? default_catalog()[0].clone()
+    let row = project_object(helm_kind, rels[0], 0, true, 0)
+    assert row.cells[1] == "web"
+    assert row.cells[2] == "2"
+    assert row.cells[3] == "failed"
+    assert row.tones[3] == CellTone.Danger
+    assert row.cells[5] == "2"
+
+    let rep = diagnose_object(helm_kind, rels[0], [])
+    assert rep.health == Health.Failing
+    assert rep.findings.len() == 1
+
+    // Demo mode lists native Helm releases cleanly
+    let app = tui.TestApp.new<Msg>(120u16, 34u16)
+    let st = AppState.new(true, false, .None, .Some("helm"), "", 0)
+    assert st.rows.len() == 3
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("ingress-nginx")
+    assert app.contains("postgresql")
+    assert app.contains("failed")
+}
+
+test "logs view clamps scroll at bottom and supports follow/pause mode" {
+    let app = tui.TestApp.new<Msg>(120u16, 20u16)
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+
+    // Open logs -> follow starts enabled
+    let _ = send_key(mut app, mut st, 'l')
+    assert st.view_mode == ViewMode.Logs
+    assert st.log_follow
+
+    // Draw once so viewport_rows reflects the 20-row terminal height
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("FOLLOWING")
+
+    // Load 40 log lines via BackendReply.LogsLoaded
+    let lines: Vec<str> = []
+    for i in 0u64..40 {
+        lines.push("line-$i INFO sample output")
+    }
+    let _ = handle_msg(mut st, Msg.Backend {
+        reply: BackendReply.LogsLoaded { pod_name: "demo/pod", lines },
+    })
+    let page = st.detail_page_size()
+    let max_scroll = st.detail_max_scroll()
+    assert max_scroll == 40 - page
+    assert st.detail_scroll == max_scroll
+
+    // Pressing 'j' or Down at bottom MUST stop at max_scroll
+    let _ = send_key(mut app, mut st, 'j')
+    assert st.detail_scroll == max_scroll
+    let _ = send_key(mut app, mut st, terminal.KEY_DOWN)
+    assert st.detail_scroll == max_scroll
+    let _ = send_key(mut app, mut st, terminal.KEY_PAGE_DOWN)
+    assert st.detail_scroll == max_scroll
+
+    // Scrolling up with 'k' pauses follow mode
+    let _ = send_key(mut app, mut st, 'k')
+    assert !st.log_follow
+    assert st.detail_scroll == max_scroll - 1
+    let paused_scroll = st.detail_scroll
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("PAUSED")
+
+    // While paused, incoming log updates MUST NOT auto-scroll
+    let more_lines: Vec<str> = []
+    for i in 0u64..50 {
+        more_lines.push("line-$i INFO sample output")
+    }
+    let _ = handle_msg(mut st, Msg.Backend {
+        reply: BackendReply.LogsLoaded { pod_name: "demo/pod", lines: more_lines },
+    })
+    assert st.detail_scroll == paused_scroll
+
+    // Pressing 's' resumes follow mode and jumps to bottom
+    let _ = send_key(mut app, mut st, 's')
+    assert st.log_follow
+    assert st.detail_scroll == st.detail_max_scroll()
+
+    // While following, incoming log updates stay pinned to bottom
+    let even_more: Vec<str> = []
+    for i in 0u64..60 {
+        even_more.push("line-$i INFO sample output")
+    }
+    let _ = handle_msg(mut st, Msg.Backend {
+        reply: BackendReply.LogsLoaded { pod_name: "demo/pod", lines: even_more },
+    })
+    assert st.detail_scroll == st.detail_max_scroll()
+
+    // Pressing 's' pauses follow mode even while at the bottom
+    let _ = send_key(mut app, mut st, 's')
+    assert !st.log_follow
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("PAUSED")
+
+    // Pressing 'G' jumps to bottom and resumes follow mode
+    let _ = send_key(mut app, mut st, 'g')
+    assert st.detail_scroll == 0
+    assert !st.log_follow
+    let _ = send_key(mut app, mut st, 'G')
+    assert st.detail_scroll == st.detail_max_scroll()
+    assert st.log_follow
+}
+
+test "sofka-style custom columns: JSON Pointer, types, formatters, specificity, overlay vs replace, and typed sorting" {
+    let cert_ar = kube.ApiResource.new("cert-manager.io", "v1", "Certificate", "certificates", kube.Scope.Namespaced)
+    let cert_kind = ResourceKind {
+        api_resource: cert_ar.clone(),
+        singular: "certificate",
+        short_names: ["cert"],
+        category: "crd",
+        is_crd: true,
+    }
+
+    // Build two Certificate CRs with conditions, future notAfter timestamps, issuerRef, labels with '/', and quantities
+    let now = parse_rfc3339_secs("2026-12-23T00:00:00Z") ?? 0i64
+
+    let c1_labels: Map<str, str> = Map.new()
+    c1_labels.insert("app.kubernetes.io/part-of", "edge-tls")
+    let c1 = kube.DynamicObject {
+        types: .Some(kube.TypeMeta { api_version: "cert-manager.io/v1", kind: "Certificate" }),
+        metadata: kube.ObjectMeta {
+            name: .Some("api-tls"),
+            r#namespace: .Some("prod"),
+            uid: .Some("uid-c1"),
+            creation_timestamp: .Some("2026-12-20T00:00:00Z"),
+            labels: c1_labels,
+        },
+        data: Map.new(),
+    }
+    c1.data.insert("spec", "{\"issuerRef\":{\"name\":\"letsencrypt-prod\"},\"image\":\"ghcr.io/org/cert:v1.15.2@sha256:abcdef\",\"resources\":{\"requests\":{\"cpu\":\"500m\",\"memory\":\"512Mi\"}},\"priority\":10}")
+    c1.data.insert("status", "{\"notAfter\":\"2027-01-22T00:00:00Z\",\"state\":\"Healthy\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}")
+
+    let c2 = kube.DynamicObject {
+        types: .Some(kube.TypeMeta { api_version: "cert-manager.io/v1", kind: "Certificate" }),
+        metadata: kube.ObjectMeta {
+            name: .Some("web-tls"),
+            r#namespace: .Some("prod"),
+            uid: .Some("uid-c2"),
+            creation_timestamp: .Some("2026-12-22T00:00:00Z"),
+        },
+        data: Map.new(),
+    }
+    c2.data.insert("spec", "{\"issuerRef\":{\"name\":\"internal-ca\"},\"image\":\"registry:5000/web:2.4\",\"resources\":{\"requests\":{\"cpu\":\"2\",\"memory\":\"1Gi\"}},\"priority\":2}")
+    c2.data.insert("status", "{\"notAfter\":\"2026-12-28T00:00:00Z\",\"state\":\"Degraded\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\"}]}")
+
+    // 1. Specificity resolution: apiVersion/plural beats group/plural beats bare plural beats kind
+    let views: Map<str, CustomViewConfig> = Map.new()
+    views.insert("certificate", CustomViewConfig { sort: .Some("KIND_FALLBACK") })
+    views.insert("certificates", CustomViewConfig { sort: .Some("PLURAL_FALLBACK") })
+    views.insert("cert-manager.io/certificates", CustomViewConfig { sort: .Some("GROUP_FALLBACK") })
+    views.insert("cert-manager.io/v1/certificates", CustomViewConfig {
+        sort: .Some("EXPIRES:desc"),
+        replace: false,
+        columns: [
+            CustomColumnSpec { name: "READY", path: "Ready", r#type: "condition" },
+            CustomColumnSpec { name: "EXPIRES", path: "/status/notAfter", r#type: "time" },
+            CustomColumnSpec { name: "ISSUER", path: "/spec/issuerRef/name", wide: true },
+            CustomColumnSpec { name: "PART-OF", path: "/metadata/labels/app.kubernetes.io~1part-of" },
+            CustomColumnSpec { name: "TAG", path: "/spec/image", r#type: "text", format: .Some("image-tag") },
+            CustomColumnSpec { name: "CPU", path: "/spec/resources/requests/cpu", r#type: "quantity", format: .Some("cpu") },
+            CustomColumnSpec { name: "MEM", path: "/spec/resources/requests/memory", r#type: "quantity", format: .Some("memory") },
+            CustomColumnSpec { name: "PRIO", path: "/spec/priority", r#type: "number" },
+            CustomColumnSpec { name: "STATUS", path: "/status/state", r#type: "status" },
+        ],
+    })
+    let resolved = resolve_custom_view(views, cert_kind)
+    assert resolved is .Some(v) && v.sort == .Some("EXPIRES:desc")
+
+    // 2. Overlay mode (wide = false): ISSUER is hidden, STATUS replaces built-in STATUS in-place,
+    // new columns are inserted before AGE!
+    let cols_narrow = effective_columns_for_kind(cert_kind, false, resolved, false)
+    // Built-in CRD cols: NAME, STATUS, AGE -> overlay adds READY, EXPIRES, PART-OF, TAG, CPU, MEM, PRIO before AGE
+    assert cols_narrow[0].title == "NAME"
+    assert cols_narrow[1].title == "STATUS"
+    assert cols_narrow[2].title == "READY"
+    assert cols_narrow[3].title == "EXPIRES"
+    assert cols_narrow[cols_narrow.len() - 1].title == "AGE"
+    assert find_col_index_by_title(cols_narrow, "issuer").is_none()
+
+    // Wide mode reveals ISSUER
+    let cols_wide = effective_columns_for_kind(cert_kind, false, resolved, true)
+    assert find_col_index_by_title(cols_wide, "issuer").is_some()
+
+    // 3. Projection values, tones, and typed sort keys
+    let r1 = project_object_with_view(cert_kind, c1, 0, false, now, resolved, true)
+    let r2 = project_object_with_view(cert_kind, c2, 1, false, now, resolved, true)
+    assert r1.cells[0] == "api-tls"
+    assert r1.cells[1] == "Healthy" && r1.tones[1] == CellTone.Ok
+    assert r2.cells[1] == "Degraded" && r2.tones[1] == CellTone.Warn
+    assert r1.cells[2] == "True" && r1.tones[2] == CellTone.Ok
+    assert r2.cells[2] == "False" && r2.tones[2] == CellTone.Danger
+    assert r1.cells[3] == "in 30d"
+    assert r2.cells[3] == "in 5d"
+    assert r1.cells[4] == "letsencrypt-prod"
+    assert r1.cells[5] == "edge-tls"
+    assert r1.cells[6] == "v1.15.2"
+    assert r2.cells[6] == "2.4"
+    assert r1.cells[7] == "500m"
+    assert r2.cells[7] == "2"
+    assert r1.cells[8] == "512Mi"
+    assert r2.cells[8] == "1Gi"
+
+    // Typed sort keys: 500m < 2, 512Mi < 1Gi, priority 2 < 10, expires 5d < 30d
+    assert cmp_sort_key(r1.sort_keys[7], r2.sort_keys[7]) == Ordering.Less
+    assert cmp_sort_key(r1.sort_keys[8], r2.sort_keys[8]) == Ordering.Less
+    assert cmp_sort_key(r2.sort_keys[9], r1.sort_keys[9]) == Ordering.Less
+    assert cmp_sort_key(r2.sort_keys[3], r1.sort_keys[3]) == Ordering.Less
+
+    // 4. Replace mode (`replace: true`): ONLY declared columns (+ NAMESPACE when all_namespaces)
+    let rep_view = CustomViewConfig {
+        replace: true,
+        columns: [
+            CustomColumnSpec { name: "NAME", path: "/metadata/name" },
+            CustomColumnSpec { name: "READY", path: "Ready", r#type: "condition" },
+        ],
+    }
+    let rep_cols = effective_columns_for_kind(cert_kind, true, .Some(rep_view.clone()), false)
+    assert rep_cols.len() == 3
+    assert rep_cols[0].title == "NAMESPACE"
+    assert rep_cols[1].title == "NAME"
+    assert rep_cols[2].title == "READY"
+    let rep_row = project_object_with_view(cert_kind, c1, 0, true, now, .Some(rep_view), false)
+    assert rep_row.cells == ["prod", "api-tls", "True"]
+}
+
+test "custom columns config round-trip, sibling views.json merge, live force_full, and TUI :col / w toggle" {
+    provide { std.sys.MemFs } {
+        let dir = "/cfg/bloody-k8s"
+        let views_path = "$dir/views.json"
+        let cfg_path = "$dir/config.json"
+
+        // Write a standalone views.json in sofka style
+        let views_json = "{\"views\":{\"v1/pods\":{\"sort\":\"IMAGE:asc\",\"columns\":[{\"name\":\"IMAGE\",\"path\":\"/spec/containers/0/image\",\"type\":\"text\",\"format\":\"image-tag\"},{\"name\":\"SA\",\"path\":\"/spec/serviceAccountName\",\"wide\":true}]}}}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let _ = try std.sys.write_text(views_path, views_json)
+
+        // load_config_from_path merges sibling views.json even before config.json exists
+        let loaded = load_config_from_path(cfg_path)
+        assert loaded.views.len() == 1
+        assert loaded.views.contains("v1/pods")
+
+        // Round-trip save & reload through config.json
+        assert save_config_to_path(cfg_path, loaded)
+        let reloaded = load_config_from_path(cfg_path)
+        assert reloaded.views == loaded.views
+
+        // Live mode AppState: applying custom view forces full object fetch (`force_full: true`)
+        let live_st = AppState.new(false, false, .None, .Some("pods"), "prod", 0)
+        live_st.apply_config(reloaded)
+        let saw_force_full = false
+        for i in 0u64..live_st.pending_cmds.len() {
+            if live_st.pending_cmds[i] is BackendCmd.List { force_full: true, .. } {
+                saw_force_full = true
+            }
+        }
+        assert saw_force_full
+    }
+
+    // Interactive TUI test in demo mode: :col add, w wide toggle, :col remove, :col reset
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+    let app = tui.TestApp.new<Msg>(140u16, 28u16)
+
+    // Add a wide custom column via :col command
+    let _ = st.run_command("col add NODE2 /spec/nodeName text --wide")
+    assert st.config_dirty
+    assert st.wide_mode
+    assert find_col_index_by_title(st.cached_cols, "node2").is_some()
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("NODE2")
+    assert app.contains("[WIDE]")
+
+    // Press 'w' to toggle wide mode OFF -> NODE2 column disappears
+    let _ = send_key(mut app, mut st, 'w')
+    assert !st.wide_mode
+    assert find_col_index_by_title(st.cached_cols, "node2").is_none()
+
+    // Press 'w' again -> NODE2 reappears
+    let _ = send_key(mut app, mut st, 'w')
+    assert st.wide_mode
+    assert find_col_index_by_title(st.cached_cols, "node2").is_some()
+
+    // Remove and reset custom columns
+    let _ = st.run_command("col remove NODE2")
+    assert find_col_index_by_title(st.cached_cols, "node2").is_none()
+    let _ = st.run_command("col add PHASE /status/phase status")
+    assert find_col_index_by_title(st.cached_cols, "phase").is_some()
+    let _ = st.run_command("col reset")
+    assert st.active_custom_view().is_none()
+}
+
+test "cluster-wide triage ('!' / :triage) ranks demo incidents, renders summary, and Enter jumps to Diagnostics" {
+    let app = tui.TestApp.new<Msg>(120u16, 36u16)
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+
+    // Press '!' in Table view -> opens ViewMode.Triage with ranked incidents
+    let _ = send_key(mut app, mut st, '!')
+    assert st.view_mode == ViewMode.Triage
+    assert st.triage is .Some(rep) && rep.failing_count > 0 && !rep.items.is_empty()
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("FAIL")
+    assert app.contains("scanned")
+
+    // Move down and back up with j/k
+    let first_item_name = if st.triage is .Some(rep) { rep.items[0].name.clone() } else { "" }
+    let _ = send_key(mut app, mut st, 'j')
+    assert st.triage_cursor == 1
+    let _ = send_key(mut app, mut st, 'k')
+    assert st.triage_cursor == 0
+
+    // Press Enter -> jumps directly to that incident's Diagnostics view!
+    let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+    assert st.view_mode == ViewMode.Diagnostics
+    assert st.incident is .Some(inc) && inc.target_name == first_item_name
+
+    // Esc back to Table, open via :triage command, press 't' to jump to Table
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert st.view_mode == ViewMode.Table
+    let _ = st.run_command("triage")
+    assert st.view_mode == ViewMode.Triage
+    let _ = send_key(mut app, mut st, 't')
+    assert st.view_mode == ViewMode.Table
+    assert st.selected_row() is .Some(r) && r.name == first_item_name
+}
+
+test "safe Secret decode toggle ('x') opens encoded by default, decodes in-memory, and re-encodes in Yaml and Describe" {
+    let app = tui.TestApp.new<Msg>(120u16, 34u16)
+    let st = AppState.new(true, false, .None, .Some("secrets"), "", 0)
+    assert st.rows.len() >= 1
+    assert st.rows[0].name == "db-credentials"
+
+    // Open YAML manifest -> MUST start encoded (never plaintext by default)
+    let _ = send_key(mut app, mut st, 'y')
+    assert st.view_mode == ViewMode.Yaml
+    assert !st.secret_decoded
+    let joined_enc = std.text.join(st.detail_lines, "\n")
+    assert joined_enc.contains("YWRtaW4=")
+    assert !joined_enc.contains("username: admin")
+
+    // Press 'x' -> decodes in-memory and displays header badge + decoded values
+    let _ = send_key(mut app, mut st, 'x')
+    assert st.secret_decoded
+    let joined_dec = std.text.join(st.detail_lines, "\n")
+    assert joined_dec.contains("username: admin")
+    assert joined_dec.contains("password: secret")
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("DECODED (in-memory)")
+
+    // Press 'x' again -> re-encodes
+    let _ = send_key(mut app, mut st, 'x')
+    assert !st.secret_decoded
+    let joined_reenc = std.text.join(st.detail_lines, "\n")
+    assert joined_reenc.contains("YWRtaW4=")
+    assert !joined_reenc.contains("username: admin")
+
+    // Open Describe -> starts encoded, 'x' decodes, 'x' re-encodes
+    let _ = send_key(mut app, mut st, 'd')
+    assert st.view_mode == ViewMode.Describe
+    assert !st.secret_decoded
+    let _ = send_key(mut app, mut st, 'x')
+    assert st.secret_decoded
+    let desc_dec = std.text.join(st.detail_lines, "\n")
+    assert desc_dec.contains("admin")
+    assert desc_dec.contains("secret")
+    let _ = send_key(mut app, mut st, 'x')
+    assert !st.secret_decoded
+}
+
+test "quick copy ('C' and 'K') populates pending_clipboard with resource ref and equivalent kubectl command" {
+    let app = tui.TestApp.new<Msg>(120u16, 34u16)
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+    assert st.context_name == "prod-us-east-1 (demo)"
+
+    // Row 0 is default/api-gateway-7f9b8c-x2k9p
+    let _ = send_key(mut app, mut st, 'C')
+    assert st.pending_clipboard == .Some("default/api-gateway-7f9b8c-x2k9p")
+    assert st.toast is .Some(t) && t.text == "Copied: default/api-gateway-7f9b8c-x2k9p"
+
+    let _ = send_key(mut app, mut st, 'K')
+    assert st.pending_clipboard == .Some("kubectl -n default get pods api-gateway-7f9b8c-x2k9p")
+    assert st.toast is .Some(t) && t.text == "Copied: kubectl -n default get pods api-gateway-7f9b8c-x2k9p"
+
+    // In Logs view, 'K' generates `kubectl -n default logs api-gateway-7f9b8c-x2k9p`
+    let _ = send_key(mut app, mut st, 'l')
+    assert st.view_mode == ViewMode.Logs
+    let _ = send_key(mut app, mut st, 'K')
+    assert st.pending_clipboard == .Some("kubectl -n default logs api-gateway-7f9b8c-x2k9p")
+
+    // In Yaml view, 'K' generates `kubectl -n default get pods api-gateway-7f9b8c-x2k9p -o yaml`
+    let _ = send_key(mut app, mut st, 'y')
+    assert st.view_mode == ViewMode.Yaml
+    let _ = send_key(mut app, mut st, 'K')
+    assert st.pending_clipboard == .Some("kubectl -n default get pods api-gateway-7f9b8c-x2k9p -o yaml")
+
+    // In Describe view with live context, includes `--context`
+    st.context_name = "prod-cluster"
+    let _ = send_key(mut app, mut st, 'd')
+    assert st.view_mode == ViewMode.Describe
+    let _ = send_key(mut app, mut st, 'K')
+    assert st.pending_clipboard == .Some("kubectl --context prod-cluster -n default describe pods api-gateway-7f9b8c-x2k9p")
+}
+
+test "workload logs ('l' on Deployment), JSON pretty-print ('J'), and previous logs toggle ('p')" {
+    let app = tui.TestApp.new<Msg>(140u16, 34u16)
+    let st = AppState.new(true, false, .None, .Some("deploy"), "", 0)
+    assert st.rows.len() >= 1
+    assert st.rows[0].name == "api-gateway"
+
+    // Press 'l' on Deployment -> opens merged multi-pod workload logs
+    let _ = send_key(mut app, mut st, 'l')
+    assert st.view_mode == ViewMode.Logs
+    assert !st.log_workload_pods.is_empty()
+    let raw_joined = std.text.join(st.detail_lines, "\n")
+    assert raw_joined.contains("[api-gateway-7f9b8c-x2k9p]")
+    assert raw_joined.contains("\"level\":\"info\"")
+
+    // Press 'J' -> toggles JSON pretty-print ON without re-fetching
+    let _ = send_key(mut app, mut st, 'J')
+    assert st.log_json_pretty
+    assert st.toast is .Some(t) && t.text.contains("JSON pretty-print: ON")
+    let pretty_joined = std.text.join(st.detail_lines, "\n")
+    assert pretty_joined.contains("[INFO] 10:59:50 order accepted status=201 route=/v1/orders")
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("JSON")
+
+    // Press 'J' again -> toggles JSON pretty-print OFF and restores raw lines
+    let _ = send_key(mut app, mut st, 'J')
+    assert !st.log_json_pretty
+    let restored = std.text.join(st.detail_lines, "\n")
+    assert restored.contains("\"level\":\"info\"")
+
+    // Press 'p' -> toggles previous container logs ON
+    let _ = send_key(mut app, mut st, 'p')
+    assert st.log_previous
+    let prev_joined = std.text.join(st.detail_lines, "\n")
+    assert prev_joined.contains("[previous]")
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("PREVIOUS")
+
+    // Press 'p' again -> toggles previous OFF
+    let _ = send_key(mut app, mut st, 'p')
+    assert !st.log_previous
+}
+
+test "Deployment rollout history ('O' / :rollout) and rollout restart ('o' / :restart) with read-only guardrail" {
+    let app = tui.TestApp.new<Msg>(140u16, 34u16)
+    let st = AppState.new(true, false, .None, .Some("deploy"), "", 0)
+    assert st.rows.len() >= 1
+    assert st.rows[0].name == "api-gateway"
+
+    // Press 'O' on Deployment -> opens ViewMode.Rollout with revision history
+    let _ = send_key(mut app, mut st, 'O')
+    assert st.view_mode == ViewMode.Rollout
+    assert st.rollout is .Some(hist) && hist.revisions.len() == 2 && hist.revisions[0].revision == 3 && hist.revisions[0].is_current
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("api-gateway-7f9b8c")
+    assert app.contains("RollingUpdate")
+    assert app.contains("Complete")
+    assert app.contains("★")
+
+    // Press 'o' inside Rollout view -> triggers rollout restart
+    let _ = send_key(mut app, mut st, 'o')
+    assert st.toast is .Some(t) && t.text.contains("Triggered rollout restart for api-gateway")
+
+    // Esc returns to Table, ':rollout' re-opens Rollout view
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert st.view_mode == ViewMode.Table
+    let _ = st.run_command("rollout")
+    assert st.view_mode == ViewMode.Rollout
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert st.view_mode == ViewMode.Table
+
+    // Press 'o' in Table view -> triggers rollout restart
+    let _ = send_key(mut app, mut st, 'o')
+    assert st.toast is .Some(t) && t.text.contains("Triggered rollout restart for api-gateway")
+
+    // Read-only mode blocks rollout restart ('o')
+    let ro = AppState.new(true, true, .None, .Some("deploy"), "", 0)
+    let _ = send_key(mut app, mut ro, 'o')
+    assert ro.toast is .Some(t) && t.text.contains("Read-only mode: rollout restart blocked")
+}
+
+test "snapshot time-travel diff ('B' bookmark, mutate, 'D' diff, re-bookmark, and Secret refusal)" {
+    let app = tui.TestApp.new<Msg>(140u16, 34u16)
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+    assert st.rows.len() == 6
+
+    // Pressing 'D' before bookmarking shows helpful info toast
+    let _ = send_key(mut app, mut st, 'D')
+    assert st.view_mode == ViewMode.Table
+    assert st.toast is .Some(t) && t.text.contains("No baseline bookmark")
+
+    // Press 'B' to bookmark current pods in demo mode
+    let _ = send_key(mut app, mut st, 'B')
+    assert st.toast is .Some(t) && t.text.contains("Bookmarked 6 pods (baseline)")
+
+    // Delete the first pod (api-gateway-7f9b8c-x2k9p) to create drift
+    let deleted_name = st.rows[0].name.clone()
+    let _ = send_key(mut app, mut st, terminal.KEY_DELETE)
+    assert st.overlay == OverlayMode.ConfirmDelete
+    let _ = send_key(mut app, mut st, 'y')
+    assert st.rows.len() == 5
+
+    // Press 'D' -> opens ViewMode.Diff showing 1 removed, 5 unchanged
+    let _ = send_key(mut app, mut st, 'D')
+    assert st.view_mode == ViewMode.Diff
+    assert st.diff_report is .Some(rep)
+        && rep.removed_count == 1
+        && rep.added_count == 0
+        && rep.modified_count == 0
+        && rep.unchanged_count == 5
+        && rep.changes.len() == 1
+        && rep.changes[0].kind == DiffChangeKind.Removed
+        && rep.changes[0].name == deleted_name
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("baseline")
+    assert app.contains("-1 removed")
+    assert app.contains(deleted_name)
+
+    // Press 'B' inside Diff view -> re-bookmarks current state as new baseline -> 0 drift!
+    let _ = send_key(mut app, mut st, 'B')
+    assert st.view_mode == ViewMode.Diff
+    assert st.diff_report is .Some(rep2) && rep2.changes.is_empty() && rep2.unchanged_count == 5
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("No drift since baseline")
+
+    // Esc returns to Table
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert st.view_mode == ViewMode.Table
+
+    // Secrets cannot be bookmarked
+    let sec_st = AppState.new(true, false, .None, .Some("secrets"), "", 0)
+    let _ = send_key(mut app, mut sec_st, 'B')
+    assert sec_st.toast is .Some(t) && t.text == "Secrets cannot be bookmarked"
+    assert sec_st.snapshot_bookmarks.len() == 0
+}
+
+test "navigation breadcrumb stack (Backspace / Forward) and saved view pins (:pin / 1-9 / :unpin / config round-trip)" {
+    let app = tui.TestApp.new<Msg>(140u16, 34u16)
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+    assert st.active_kind.api_resource.plural == "pods"
+    assert !st.nav_history.can_go_back()
+
+    // Filter pods and pin to slot 1 via `:pin work`
+    st.switch_namespace(.Some("payments"))
+    st.filter_query = "checkout"
+    st.rebuild_rows()
+    assert st.rows.len() >= 1
+    let _ = st.run_command("pin work")
+    assert st.config_dirty
+    assert st.view_pins.len() == 1
+    assert st.view_pins[0].name == "work"
+    assert st.view_pins[0].resource == "pods"
+    assert st.view_pins[0].r#namespace == .Some("payments")
+    assert st.view_pins[0].filter == "checkout"
+    assert st.toast is .Some(t) && t.text.contains("Pinned #1: work")
+
+    // Switch to deployments via command palette -> pushes pods onto nav_history
+    let _ = st.run_command("deployments")
+    assert st.active_kind.api_resource.plural == "deployments"
+    assert st.nav_history.can_go_back()
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert app.contains("pods › deployments")
+
+    // Press Backspace -> returns cleanly to pods (with payments ns & checkout filter restored!)
+    let _ = send_key(mut app, mut st, terminal.KEY_BACKSPACE)
+    assert st.active_kind.api_resource.plural == "pods"
+    assert st.active_namespace == .Some("payments")
+    assert st.filter_query == "checkout"
+    assert st.toast is .Some(t) && t.text.contains("Back to pods")
+
+    // Press '>' -> goes forward to deployments
+    let _ = send_key(mut app, mut st, '>')
+    assert st.active_kind.api_resource.plural == "deployments"
+    assert st.toast is .Some(t) && t.text.contains("Forward to deployments")
+
+    // Switch to services in all namespaces, then press '1' -> restores pinned `work` view!
+    let _ = st.run_command("services")
+    st.switch_namespace(.None)
+    assert st.active_kind.api_resource.plural == "services"
+    assert st.active_namespace.is_none()
+    let _ = send_key(mut app, mut st, '1')
+    assert st.active_kind.api_resource.plural == "pods"
+    assert st.active_namespace == .Some("payments")
+    assert st.filter_query == "checkout"
+    assert st.toast is .Some(t) && t.text.contains("Pin #1: work")
+
+    // `:pins` lists pins, `:unpin 1` removes slot 1
+    let _ = st.run_command("pins")
+    assert st.toast is .Some(t) && t.text.contains("1:work")
+
+    // Config save/load round-trip preserves view pins
+    provide { std.sys.MemFs } {
+        let cfg = st.to_config()
+        assert cfg.pins.len() == 1
+        assert save_config_to_path("/cfg/pins-test.json", cfg)
+        let loaded = load_config_from_path("/cfg/pins-test.json")
+        assert loaded.pins.len() == 1
+        assert loaded.pins[0].name == "work"
+        assert loaded.pins[0].filter == "checkout"
+    }
+
+    let _ = st.run_command("unpin 1")
+    assert st.view_pins.is_empty()
+}
+
+test "YAML manifest starts sequence objects on the same line as '-'" {
+    let raw_lines: Vec<str> = [
+        "spec:",
+        "  volumes:",
+        "    -",
+        "      name: tmp",
+        "      emptyDir: {}",
+        "    -",
+        "      name: kube-api-access-cgnxm",
+        "      projected:",
+        "        sources:",
+        "          -",
+        "            serviceAccountToken:",
+        "              expirationSeconds: 3607",
+        "              path: token",
+        "          -",
+        "            configMap:",
+        "              name: kube-root-ca.crt",
+        "              items:",
+        "                -",
+        "                  key: ca.crt",
+    ]
+    let out = compact_yaml_seq_lines(raw_lines)
+    assert out == [
+        "spec:",
+        "  volumes:",
+        "    - name: tmp",
+        "      emptyDir: {}",
+        "    - name: kube-api-access-cgnxm",
+        "      projected:",
+        "        sources:",
+        "          - serviceAccountToken:",
+        "              expirationSeconds: 3607",
+        "              path: token",
+        "          - configMap:",
+        "              name: kube-root-ca.crt",
+        "              items:",
+        "                - key: ca.crt",
+    ]
+
+    // Also verify end-to-end with a real demo Pod manifest (no bare '-' lines)
+    let demo = DemoCluster.default()
+    let pods = demo.list("pods", .None)
+    assert !pods.is_empty()
+    let manifest = format_object_manifest(pods[0])
+    let has_inline_seq = false
+    for i in 0u64..manifest.len() {
+        let trimmed = manifest[i].trim()
+        assert trimmed != "-"
+        if trimmed.starts_with("- ") {
+            has_inline_seq = true
+        }
+    }
+    assert has_inline_seq
+}
+
+test "live mode rollout history fetches full Deployment and namespace ReplicaSets" {
+    let demo = DemoCluster.default()
+    let deploys = demo.list("deployments", .Some("default"))
+    let rsets = demo.list("replicasets", .Some("default"))
+    assert !deploys.is_empty()
+    assert !rsets.is_empty()
+
+    // Live-mode state with a lightweight _table_summary stub (like ListedTable produces)
+    let st = AppState.new(false, false, .None, .Some("deployments"), "admin@lab", 1_700_000_000)
+    st.pending_cmds.clear()
+    let stub_meta = kube.ObjectMeta {
+        name: deploys[0].metadata.name.clone(),
+        r#namespace: deploys[0].metadata.r#namespace.clone(),
+    }
+    let stub = kube.DynamicObject {
+        types: .Some(kube.TypeMeta { api_version: "apps/v1", kind: "Deployment" }),
+        metadata: stub_meta,
+    }
+    stub.data.insert("_table_summary", "1")
+    st.objects = [stub]
+    let dname = (deploys[0].metadata.name ?? "api-gateway").clone()
+    st.all_rows = [ResourceRow {
+        uid: "stub-1",
+        obj_idx: 0,
+        r#namespace: "default",
+        name: dname.clone(),
+        cells: ["default", dname],
+        tones: [CellTone.Quiet, CellTone.Normal],
+        search_key: "default api-gateway",
+        sort_keys: [],
+    }]
+    st.rebuild_rows()
+
+    // Pressing O in live mode queues BackendCmd.FetchRollout instead of using the stub
+    st.open_rollout_history()
+    assert st.view_mode == ViewMode.Rollout
+    assert st.rollout.is_none()
+    assert st.loading
+    assert st.pending_cmds.len() == 1
+    assert st.pending_cmds[0] is BackendCmd.FetchRollout { .. }
+
+    // Delivering RolloutLoaded populates full Deployment status & ReplicaSet revisions
+    let _ = handle_msg(mut st, Msg.Backend {
+        reply: BackendReply.RolloutLoaded {
+            deploy: deploys[0].clone(),
+            replicasets: rsets,
+            r#namespace: .Some("default"),
+        },
+    })
+    assert !st.loading
+    assert st.rollout is .Some(hist) && !hist.revisions.is_empty() && hist.desired_replicas > 0
+}
+
+priv fn send_ctrl_key(mut app: tui.TestApp<Msg>, mut st: AppState, ch: u32) -> tui.Action {
+    let act = send_key(mut app, mut st, ch, terminal.MOD_CTRL)
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    act
+}
+
+test "Neovim hotkeys: Ctrl+D/U/F/B, H/M/L, Ctrl+W/U/[, Ctrl+O/I, Ctrl+X delete" {
+    let app = tui.TestApp.new<Msg>(140u16, 20u16)
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert st.rows.len() >= 4
+    assert st.table.selected == 0
+
+    // Ctrl+D scrolls half-page down in Table view (does NOT open ConfirmDelete!)
+    let _ = send_ctrl_key(mut app, mut st, 'd')
+    assert st.overlay == OverlayMode.None
+    assert st.table.selected > 0
+
+    // Ctrl+U scrolls half-page back up to 0
+    let _ = send_ctrl_key(mut app, mut st, 'u')
+    assert st.table.selected == 0
+
+    // L / M / H viewport motions
+    let _ = send_key(mut app, mut st, 'L')
+    let low_idx = st.table.selected
+    assert low_idx > 0
+    let _ = send_key(mut app, mut st, 'M')
+    assert st.table.selected <= low_idx
+    let _ = send_key(mut app, mut st, 'H')
+    assert st.table.selected == 0
+
+    // Ctrl+X opens ConfirmDelete; Ctrl+[ acts as Escape
+    let _ = send_ctrl_key(mut app, mut st, 'x')
+    assert st.overlay == OverlayMode.ConfirmDelete
+    let _ = send_ctrl_key(mut app, mut st, '[')
+    assert st.overlay == OverlayMode.None
+
+    // Cmdline editing: ':' -> type "pin my-pods" -> Ctrl+W deletes word -> Ctrl+U clears -> Ctrl+[ closes
+    let _ = send_key(mut app, mut st, ':')
+    assert st.overlay == OverlayMode.CommandPalette
+    st.palette_input = "pin my-pods"
+    let _ = send_ctrl_key(mut app, mut st, 'w')
+    assert st.palette_input == "pin my-"
+    let _ = send_ctrl_key(mut app, mut st, 'u')
+    assert st.palette_input == ""
+    let _ = send_ctrl_key(mut app, mut st, '[')
+    assert st.overlay == OverlayMode.None
+
+    // Jump list: pods -> deployments -> Ctrl+O back -> Ctrl+I forward
+    let _ = st.run_command("deployments")
+    assert st.active_kind.api_resource.plural == "deployments"
+    let _ = send_ctrl_key(mut app, mut st, 'o')
+    assert st.active_kind.api_resource.plural == "pods"
+    let _ = send_ctrl_key(mut app, mut st, 'i')
+    assert st.active_kind.api_resource.plural == "deployments"
+
+    // Open Rollout view and press Ctrl+O -> jumps back cleanly instead of triggering rollout restart
+    let _ = send_key(mut app, mut st, 'O')
+    assert st.view_mode == ViewMode.Rollout
+    let _ = send_ctrl_key(mut app, mut st, 'o')
+    assert st.view_mode == ViewMode.Table
+    assert st.active_kind.api_resource.plural == "pods"
+
+    // Ctrl+F / Ctrl+B full-page scrolling in Table view
+    let _ = send_ctrl_key(mut app, mut st, 'f')
+    assert st.table.selected == st.rows.len() - 1
+    let _ = send_ctrl_key(mut app, mut st, 'b')
+    assert st.table.selected == 0
+}
+
+test "ContextSwitched clears cache and reloads, palette exact commands, :namespaces vs :ns, and NamespacePicker bounds" {
+    let app = tui.TestApp.new<Msg>(120u16, 34u16)
+
+    // 1. ContextSwitched clears caches, updates context_name, and queues BootstrapMeta/Discover/List
+    let live = AppState.new(false, false, .None, .Some("pods"), "cluster-a", 0)
+    let demo = DemoCluster.default()
+    live.cache.insert("pods|*", demo.list("pods", .None))
+    live.objects = demo.list("pods", .None)
+    live.reproject_objects()
+    live.prewarmed = true
+    live.pending_cmds.clear()
+
+    let _ = handle_msg(mut live, Msg.Backend {
+        reply: BackendReply.ContextSwitched { context_name: "cluster-b" },
+    })
+    assert live.context_name == "cluster-b"
+    assert live.cache.is_empty()
+    assert live.table_cache.is_empty()
+    assert live.objects.is_empty()
+    assert live.rows.is_empty()
+    assert !live.prewarmed
+    assert live.pending_cmds.len() >= 3
+
+    // 2. :namespaces opens Namespace resource table, while :ns opens NamespacePicker
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+    let _ = st.run_command("namespaces")
+    assert st.overlay == OverlayMode.None
+    assert st.active_kind.api_resource.kind == "Namespace"
+    let _ = st.run_command("ns")
+    assert st.overlay == OverlayMode.NamespacePicker
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert st.overlay == OverlayMode.None
+
+    // 3. Exact command aliases in CommandPalette (:auto, :ro, :quit) execute directly on Enter
+    let _ = send_key(mut app, mut st, ':')
+    st.palette_input = "light"
+    st.palette_cursor = 0
+    let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+    assert st.appearance == AppearanceMode.Light
+
+    let _ = send_key(mut app, mut st, ':')
+    st.palette_input = "auto"
+    st.palette_cursor = 0
+    let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+    assert st.appearance == AppearanceMode.Auto
+
+    let _ = send_key(mut app, mut st, ':')
+    st.palette_input = "ro"
+    st.palette_cursor = 0
+    let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+    assert st.read_only
+
+    let _ = send_key(mut app, mut st, ':')
+    st.palette_input = "quit"
+    st.palette_cursor = 0
+    let quit_act = send_key(mut app, mut st, terminal.KEY_ENTER)
+    assert quit_act is tui.Action.Quit
+
+    // 4. NamespacePicker handles shrinking namespace list without OOB panic
+    st.overlay = OverlayMode.NamespacePicker
+    st.picker_cursor = 99u64
+    let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+    assert st.overlay == OverlayMode.None
+}

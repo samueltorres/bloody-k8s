@@ -1,0 +1,987 @@
+namespace bloody_k8s
+
+/// Sort key for typed table column sorting (numbers, quantities, timestamps, text).
+@derive(std.Eq, std.Show)
+pub enum SortKey {
+    Text { val: str },
+    Num { val: i64 },
+    Missing,
+}
+
+/// One custom column definition (sofka-compatible).
+@derive(std.Json, std.Eq, std.Show)
+pub struct CustomColumnSpec {
+    /// Column header title (e.g. `"READY"`, `"EXPIRES"`, `"ISSUER"`).
+    pub name: str = "",
+    /// Extraction path:
+    /// - For `type == "condition"`: condition type name (e.g. `"Ready"`)
+    /// - Otherwise: RFC 6901 JSON Pointer (e.g. `"/status/notAfter"`, `"/spec/containers/0/image"`)
+    ///   or dot-separated path (e.g. `".spec.nodeName"`).
+    pub path: str = "",
+    /// Column type: `"text"` (default), `"number"`, `"quantity"`, `"time"`, `"condition"`, `"status"`.
+    pub r#type: str = "text",
+    /// Optional formatter: `"image-tag"`, `"cpu"`, `"memory"`.
+    pub format: Option<str> = .None,
+    /// When true, column is only shown when wide mode (`w`) is enabled.
+    pub wide: bool = false,
+    /// Optional explicit fixed width in terminal columns (0 = auto).
+    pub width: u64 = 0,
+    /// Optional text alignment: `"start"`, `"center"`, `"end"` (empty = auto).
+    pub align: str = "",
+}
+
+/// Custom table view configuration for a Kubernetes resource kind (sofka-compatible).
+@derive(std.Json, std.Eq, std.Show)
+pub struct CustomViewConfig {
+    /// Initial sort specification, e.g. `"EXPIRES:desc"` or `"NAME:asc"` or `"NAME"`.
+    pub sort: Option<str> = .None,
+    /// When true, replaces built-in columns entirely; when false (default), overlays
+    /// matching headers in-place and inserts new columns before `AGE`.
+    pub replace: bool = false,
+    /// Ordered custom column definitions.
+    pub columns: Vec<CustomColumnSpec> = [],
+}
+
+/// Resolves the most specific `CustomViewConfig` matching `kind` from `views`.
+/// Specificity order (most specific wins):
+/// 1. `<apiVersion>/<plural>` (e.g. `"cert-manager.io/v1/certificates"`, `"v1/pods"`)
+/// 2. `<group>/<plural>` (e.g. `"cert-manager.io/certificates"`)
+/// 3. `<plural>.<group>` (e.g. `"certificates.cert-manager.io"`)
+/// 4. `<plural>` (e.g. `"certificates"`, `"pods"`)
+/// 5. `<lowercase kind>` (e.g. `"certificate"`, `"pod"`)
+/// 6. `<singular>` (e.g. `"certificate"`)
+pub fn resolve_custom_view(
+    views: Map<str, CustomViewConfig>,
+    kind: ResourceKind,
+) -> Option<CustomViewConfig> {
+    if views.len() == 0 {
+        return .None
+    }
+    let ar = kind.api_resource
+    let api_ver = ascii_lower(ar.api_version)
+    let group = ascii_lower(ar.group)
+    let plural = ascii_lower(ar.plural)
+    let k_low = ascii_lower(ar.kind)
+    let sing = ascii_lower(kind.singular)
+
+    let candidates: Vec<str> = []
+    if !api_ver.is_empty() && !plural.is_empty() {
+        candidates.push("$api_ver/$plural")
+    }
+    if !group.is_empty() && !plural.is_empty() {
+        candidates.push("$group/$plural")
+        candidates.push("$plural.$group")
+    }
+    if !plural.is_empty() {
+        candidates.push(plural.clone())
+    }
+    if !k_low.is_empty() {
+        candidates.push(k_low)
+    }
+    if !sing.is_empty() {
+        candidates.push(sing)
+    }
+
+    // Fast exact lookup first
+    for ci in 0u64..candidates.len() {
+        if views.get_cloned(candidates[ci]) is .Some(v) {
+            return .Some(v)
+        }
+    }
+
+    // Case-insensitive fallback scan over view keys
+    let keys = views.keys_view()
+    for ci in 0u64..candidates.len() {
+        let target = candidates[ci]
+        for ki in 0u64..keys.len() {
+            if ascii_lower(keys[ki]) == target {
+                if views.get_cloned(keys[ki]) is .Some(v) {
+                    return .Some(v)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Canonical view key for a `ResourceKind` when saving interactive `:col` customizations.
+pub fn canonical_view_key(kind: ResourceKind) -> str {
+    let ar = kind.api_resource
+    if !ar.api_version.is_empty() {
+        "${ar.api_version}/${ar.plural}"
+    } else {
+        ar.plural.clone()
+    }
+}
+
+/// Parses a sofka sort spec like `"EXPIRES:desc"`, `"NAME:asc"`, or `"NAME"` into `(col_name_lower, desc)`.
+pub fn parse_sort_spec(spec: str) -> Option<(str, bool)> {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.contains(":") {
+        let parts = trimmed.split(":")
+        if parts.len() >= 2 {
+            let col = ascii_lower(parts[0].trim())
+            let dir = ascii_lower(parts[1].trim())
+            if col.is_empty() {
+                return .None
+            }
+            return .Some((col, dir == "desc"))
+        }
+    }
+    .Some((ascii_lower(trimmed), false))
+}
+
+/// Unescapes one RFC 6901 JSON Pointer reference token (`~1` -> `/`, `~0` -> `~`).
+pub fn unescape_json_pointer_token(tok: str) -> str {
+    if !tok.contains("~") {
+        return tok.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(tok.len())
+    let i = 0u64
+    while i < tok.len() {
+        let b = tok.byte(i)
+        if b == 0x7Eu8 && i + 1 < tok.len() {
+            let next = tok.byte(i + 1)
+            if next == 0x31u8 {
+                out.push_byte(0x2Fu8) // '/'
+                i += 2
+                continue
+            } else if next == 0x30u8 {
+                out.push_byte(0x7Eu8) // '~'
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? tok.clone()
+}
+
+/// Splits an RFC 6901 JSON Pointer (`"/a/b/0/c"`) or dot-path (`".a.b.c"` / `"a.b.c"`) into tokens.
+pub fn parse_path_tokens(path: str) -> Vec<str> {
+    let p = path.trim()
+    if p.is_empty() || p == "/" {
+        return []
+    }
+    if p.starts_with("/") {
+        let rest: view str = p[1..p.len()]
+        let raw = rest.to_owned().split("/")
+        let out: Vec<str> = Vec.with_capacity(raw.len())
+        for i in 0u64..raw.len() {
+            out.push(unescape_json_pointer_token(raw[i]))
+        }
+        return out
+    }
+    let clean = if p.starts_with(".") {
+        let rest: view str = p[1..p.len()]
+        rest.to_owned()
+    } else {
+        p
+    }
+    if clean.is_empty() {
+        return []
+    }
+    clean.split(".")
+}
+
+priv fn walk_json_value(root: std.json.Value, tokens: Vec<str>, start_idx: u64) -> Option<std.json.Value> {
+    let cur = root.clone()
+    for i in start_idx..tokens.len() {
+        let tok = tokens[i]
+        let idx_opt: Option<u64> = try std.num.parse_u64(tok)
+        if cur.get_view(tok) is .Some(child) {
+            cur = child.to_owned()
+        } else if idx_opt is .Some(arr_idx) {
+            if cur.at_view(arr_idx) is .Some(elem) {
+                cur = elem.to_owned()
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(cur)
+}
+
+/// Extracts a `std.json.Value` from a `kube.DynamicObject` at an RFC 6901 JSON Pointer (or dot-path).
+pub fn extract_json_at_path(obj: kube.DynamicObject, path: str) -> Option<std.json.Value> {
+    let tokens = parse_path_tokens(path)
+    if tokens.is_empty() {
+        return .None
+    }
+    let head = tokens[0]
+    if head == "apiVersion" {
+        if tokens.len() == 1 {
+            if obj.types is .Some(tm) {
+                return .Some(std.json.Value.Str { value: tm.api_version.clone() })
+            }
+        }
+        return .None
+    }
+    if head == "kind" {
+        if tokens.len() == 1 {
+            if obj.types is .Some(tm) {
+                return .Some(std.json.Value.Str { value: tm.kind.clone() })
+            }
+        }
+        return .None
+    }
+    if head == "metadata" {
+        if tokens.len() == 1 {
+            let raw = std.json.encode(obj.metadata)
+            let res = try std.json.Value.parse(raw)
+            if res is .Ok(v) { return .Some(v) }
+            return .None
+        }
+        let field = tokens[1]
+        if tokens.len() == 2 {
+            if field == "name" {
+                if obj.metadata.name is .Some(v) { return .Some(std.json.Value.Str { value: v.clone() }) }
+                return .None
+            }
+            if field == "namespace" {
+                if obj.metadata.r#namespace is .Some(v) { return .Some(std.json.Value.Str { value: v.clone() }) }
+                return .None
+            }
+            if field == "uid" {
+                if obj.metadata.uid is .Some(v) { return .Some(std.json.Value.Str { value: v.clone() }) }
+                return .None
+            }
+            if field == "resourceVersion" {
+                if obj.metadata.resource_version is .Some(v) { return .Some(std.json.Value.Str { value: v.clone() }) }
+                return .None
+            }
+            if field == "creationTimestamp" {
+                if obj.metadata.creation_timestamp is .Some(v) { return .Some(std.json.Value.Str { value: v.clone() }) }
+                return .None
+            }
+            if field == "deletionTimestamp" {
+                if obj.metadata.deletion_timestamp is .Some(v) { return .Some(std.json.Value.Str { value: v.clone() }) }
+                return .None
+            }
+        }
+        if field == "labels" && tokens.len() == 3 {
+            if obj.metadata.labels.get_cloned(tokens[2]) is .Some(v) {
+                return .Some(std.json.Value.Str { value: v })
+            }
+            return .None
+        }
+        if field == "annotations" && tokens.len() == 3 {
+            if obj.metadata.annotations.get_cloned(tokens[2]) is .Some(v) {
+                return .Some(std.json.Value.Str { value: v })
+            }
+            return .None
+        }
+        // Fallback: serialize metadata and walk nested fields (e.g. ownerReferences/0/name)
+        let raw = std.json.encode(obj.metadata)
+        let res = try std.json.Value.parse(raw)
+        if res is .Ok(mv) {
+            return walk_json_value(mv, tokens, 1)
+        }
+        return .None
+    }
+
+    // Any top-level field in `obj.data` (`spec`, `status`, `data`, `type`, etc.)
+    if parse_obj_field(obj, head) is .Some(root) {
+        return walk_json_value(root, tokens, 1)
+    }
+    .None
+}
+
+/// Converts a `std.json.Value` to a compact display string.
+pub fn json_value_to_text(v: std.json.Value) -> Option<str> {
+    if v.as_str() is .Some(s) {
+        return .Some(s)
+    }
+    if v.as_i64() is .Some(n) {
+        return .Some("$n")
+    }
+    if v.as_f64() is .Some(f) {
+        return .Some("$f")
+    }
+    if v.as_bool() is .Some(b) {
+        return .Some(if b { "True" } else { "False" })
+    }
+    if v.is_null() {
+        return .None
+    }
+    // Array of scalars -> comma-joined; otherwise compact JSON
+    if v.len() > 0 {
+        let parts: Vec<str> = []
+        let all_scalar = for i in 0u64..v.len() {
+            if v.at_view(i) is .Some(el) {
+                let ev = el.clone()
+                if ev.as_str() is .Some(s) {
+                    parts.push(s)
+                } else if ev.as_i64() is .Some(n) {
+                    parts.push("$n")
+                } else if ev.as_bool() is .Some(b) {
+                    parts.push(if b { "True" } else { "False" })
+                } else {
+                    break false
+                }
+            } else {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_scalar && !parts.is_empty() {
+            return .Some(std.text.join(parts, ","))
+        }
+    }
+    let encoded = v.encode()
+    if encoded.is_empty() || encoded == "null" { .None } else { .Some(encoded) }
+}
+
+/// Extracts the tag (or short digest) from a container image reference (`format = "image-tag"`).
+/// Examples:
+/// - `"ghcr.io/org/app:v1.2.3"` -> `"v1.2.3"`
+/// - `"ghcr.io/org/app:v1.2.3@sha256:abcdef..."` -> `"v1.2.3"`
+/// - `"registry:5000/org/app:2.0"` -> `"2.0"`
+/// - `"nginx@sha256:1234567890abcdef"` -> `"sha256:12345678"`
+/// - `"nginx"` -> `"latest"`
+pub fn format_image_tag(image: str) -> str {
+    let s = image.trim()
+    if s.is_empty() {
+        return "-"
+    }
+    // Strip digest if a tag is also present, or shorten digest if digest-only
+    let base = s.clone()
+    let digest = ""
+    if s.contains("@") {
+        let at_parts = s.split("@")
+        if at_parts.len() >= 2 {
+            base = at_parts[0].clone()
+            digest = at_parts[1].clone()
+        }
+    }
+    // Find last '/' so a registry port like `localhost:5000/app` is not mistaken for a tag
+    let last_slash = 0u64
+    let has_slash = false
+    for i in 0u64..base.len() {
+        if base.byte(i) == 0x2Fu8 {
+            last_slash = i
+            has_slash = true
+        }
+    }
+    let search_from = if has_slash { last_slash + 1 } else { 0u64 }
+    let colon_pos: Option<u64> = .None
+    for i in search_from..base.len() {
+        if base.byte(i) == 0x3Au8 {
+            colon_pos = .Some(i)
+        }
+    }
+    if colon_pos is .Some(cp) {
+        if cp + 1 < base.len() {
+            let tag_v: view str = base[(cp + 1)..base.len()]
+            return tag_v.to_owned()
+        }
+    }
+    if !digest.is_empty() {
+        if digest.starts_with("sha256:") && digest.len() > 15 {
+            let end = digest.floor_char_boundary(15u64)
+            let d_v: view str = digest[0..end]
+            return d_v.to_owned()
+        }
+        return digest
+    }
+    "latest"
+}
+
+/// Parses a Kubernetes resource quantity string (e.g. `"500m"`, `"2"`, `"512Mi"`, `"1.5Gi"`, `"100Ki"`, `"250M"`)
+/// into a canonical milli-unit `i64` (1 = 1milli; 1 core = 1000; 1 byte = 1000).
+pub fn parse_k8s_quantity_milli(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let neg = false
+    let start = 0u64
+    if s.byte(0) == 0x2Du8 {
+        neg = true
+        start = 1
+    } else if s.byte(0) == 0x2Bu8 {
+        start = 1
+    }
+    // Split numeric prefix (digits and optional '.') from unit suffix
+    let num_end = start
+    let dot_pos: Option<u64> = .None
+    let has_digit = false
+    while num_end < s.len() {
+        let b = s.byte(num_end)
+        if b >= 0x30u8 && b <= 0x39u8 {
+            has_digit = true
+            num_end += 1
+        } else if b == 0x2Eu8 && dot_pos.is_none() {
+            dot_pos = .Some(num_end)
+            num_end += 1
+        } else {
+            break
+        }
+    }
+    if num_end == start || !has_digit {
+        return .None
+    }
+    let num_v: view str = s[start..num_end]
+    let num_str = num_v.to_owned()
+    let suf_v: view str = s[num_end..s.len()]
+    let suffix = suf_v.to_owned()
+
+    // Parse number into (whole, frac_milli) where value = whole + frac_milli / 1000
+    let whole = 0i64
+    let frac_milli = 0i64
+    if num_str.contains(".") {
+        let parts = num_str.split(".")
+        if !parts[0].is_empty() {
+            let w_opt: Option<i64> = try std.num.parse_i64(parts[0])
+            let .Some(w) = w_opt else { return .None }
+            whole = w
+        }
+        if parts.len() > 1 && !parts[1].is_empty() {
+            let f = parts[1]
+            let scale = 100i64
+            let fi = 0u64
+            while fi < f.len() && scale >= 1i64 {
+                let d = (f.byte(fi) - 0x30u8).to_i64()
+                frac_milli += d * scale
+                scale = scale / 10i64
+                fi += 1
+            }
+        }
+    } else {
+        let w_opt: Option<i64> = try std.num.parse_i64(num_str)
+        let .Some(w) = w_opt else { return .None }
+        whole = w
+    }
+
+    if suffix == "m" {
+        return .Some(if neg { -whole } else { whole })
+    }
+    if suffix == "n" {
+        let v = whole / 1_000_000i64
+        return .Some(if neg { -v } else { v })
+    }
+    if suffix == "u" {
+        let v = whole / 1_000i64
+        return .Some(if neg { -v } else { v })
+    }
+
+    if whole > std.i64.MAX / 1000i64 {
+        return .None
+    }
+    let w_milli = whole * 1000i64
+    if w_milli > std.i64.MAX - frac_milli {
+        return .None
+    }
+    let base_milli = w_milli + frac_milli
+    let factor = if suffix.is_empty() {
+        1i64
+    } else if suffix == "k" {
+        1_000i64
+    } else if suffix == "M" {
+        1_000_000i64
+    } else if suffix == "G" {
+        1_000_000_000i64
+    } else if suffix == "T" {
+        1_000_000_000_000i64
+    } else if suffix == "Ki" {
+        1024i64
+    } else if suffix == "Mi" {
+        1_048_576i64
+    } else if suffix == "Gi" {
+        1_073_741_824i64
+    } else if suffix == "Ti" {
+        1_099_511_627_776i64
+    } else {
+        return .None
+    }
+    if base_milli > std.i64.MAX / factor {
+        return .None
+    }
+    let scaled = base_milli * factor
+    .Some(if neg { -scaled } else { scaled })
+}
+
+/// Formats a Kubernetes quantity with optional `"cpu"` or `"memory"` formatter.
+pub fn format_quantity(raw: str, fmt: Option<str>) -> (str, SortKey) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ("-", SortKey.Missing)
+    }
+    let parsed = parse_k8s_quantity_milli(trimmed)
+    let .Some(milli) = parsed else {
+        return (trimmed.clone(), SortKey.Text { val: ascii_lower(trimmed) })
+    }
+    let fmt_low = if fmt is .Some(f) { ascii_lower(f.trim()) } else { "" }
+    let is_neg = milli < 0i64
+    let abs_milli = if is_neg {
+        if milli == std.i64.MIN { std.i64.MAX } else { -milli }
+    } else {
+        milli
+    }
+    let sign = if is_neg { "-" } else { "" }
+    if fmt_low == "cpu" {
+        let disp = if abs_milli < 1000i64 {
+            "$sign${abs_milli}m"
+        } else if abs_milli % 1000i64 == 0i64 {
+            "$sign${abs_milli / 1000i64}"
+        } else {
+            let w = abs_milli / 1000i64
+            let tenths = (abs_milli % 1000i64) / 100i64
+            if tenths == 0i64 { "$sign${abs_milli}m" } else { "$sign$w.$tenths" }
+        }
+        return (disp, SortKey.Num { val: milli })
+    }
+    if fmt_low == "memory" {
+        let bytes = abs_milli / 1000i64
+        let gi = 1_073_741_824i64
+        let mi = 1_048_576i64
+        let ki = 1024i64
+        let disp = if bytes >= gi {
+            if bytes % gi == 0i64 {
+                "$sign${bytes / gi}Gi"
+            } else {
+                let w = bytes / gi
+                let tenths = ((bytes % gi) * 10i64) / gi
+                if tenths == 0i64 { "$sign${w}Gi" } else { "$sign$w.${tenths}Gi" }
+            }
+        } else if bytes >= mi {
+            "$sign${bytes / mi}Mi"
+        } else if bytes >= ki {
+            "$sign${bytes / ki}Ki"
+        } else {
+            "$sign${bytes}B"
+        }
+        return (disp, SortKey.Num { val: milli })
+    }
+    (trimmed, SortKey.Num { val: milli })
+}
+
+/// Formats an RFC3339 timestamp relative to `now_secs` (past: `"3d4h"`, future: `"in 30d"`).
+pub fn format_relative_time(ts: Option<str>, now_secs: i64) -> (str, SortKey) {
+    let .Some(raw) = ts else { return ("-", SortKey.Missing) }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ("-", SortKey.Missing)
+    }
+    let parsed = parse_rfc3339_secs(trimmed)
+    let .Some(epoch) = parsed else {
+        return (trimmed.clone(), SortKey.Text { val: ascii_lower(trimmed) })
+    }
+    if now_secs <= 0 {
+        let disp = if trimmed.len() >= 10 {
+            let d: view str = trimmed[0..10]
+            d.to_owned()
+        } else {
+            trimmed
+        }
+        return (disp, SortKey.Num { val: epoch })
+    }
+    let future = epoch > now_secs
+    let diff = if future { epoch - now_secs } else { now_secs - epoch }
+    let dur = if diff < 60 {
+        "${diff}s"
+    } else if diff < 3600 {
+        "${diff / 60}m"
+    } else if diff < 86400 {
+        let h = diff / 3600
+        let m = (diff % 3600) / 60
+        if h < 12 && m > 0 { "${h}h${m}m" } else { "${h}h" }
+    } else {
+        let d = diff / 86400
+        let h = (diff % 86400) / 3600
+        if d < 7 && h > 0 { "${d}d${h}h" } else { "${d}d" }
+    }
+    let label = if future { "in $dur" } else { dur }
+    (label, SortKey.Num { val: epoch })
+}
+
+/// Evaluates one `CustomColumnSpec` against a `kube.DynamicObject`, returning `(cell_text, tone, sort_key)`.
+pub fn eval_custom_column(
+    spec: CustomColumnSpec,
+    obj: kube.DynamicObject,
+    now_secs: i64,
+) -> (str, CellTone, SortKey) {
+    let ctype = ascii_lower(spec.r#type.trim())
+    if ctype == "condition" {
+        if parse_obj_field(obj, "status") is .Some(sv) {
+            if find_condition_status(sv, spec.path) is .Some((cval, _, _)) {
+                let tone = if cval == "True" {
+                    CellTone.Ok
+                } else if cval == "False" {
+                    CellTone.Danger
+                } else {
+                    CellTone.Warn
+                }
+                let rank = if cval == "True" { 2i64 } else if cval == "Unknown" { 1i64 } else { 0i64 }
+                return (cval, tone, SortKey.Num { val: rank })
+            }
+        }
+        return ("-", CellTone.Quiet, SortKey.Missing)
+    }
+
+    let val_opt = extract_json_at_path(obj, spec.path)
+    let .Some(val) = val_opt else {
+        return ("-", CellTone.Quiet, SortKey.Missing)
+    }
+
+    if ctype == "time" {
+        let ts_str = json_value_to_text(val)
+        let (disp, sk) = format_relative_time(ts_str, now_secs)
+        return (disp, CellTone.Quiet, sk)
+    }
+
+    if ctype == "number" {
+        let limit = std.i64.MAX / 1000i64
+        if val.as_i64() is .Some(n) {
+            let sk_val = if n > limit { std.i64.MAX } else if n < -limit { std.i64.MIN } else { n * 1000i64 }
+            return ("$n", CellTone.Normal, SortKey.Num { val: sk_val })
+        }
+        if val.as_f64() is .Some(f) {
+            let scaled = (f * 1000.0).to_i64()
+            return ("$f", CellTone.Normal, SortKey.Num { val: scaled })
+        }
+        if json_value_to_text(val) is .Some(s) {
+            let trimmed = s.trim()
+            let i_opt: Option<i64> = try std.num.parse_i64(trimmed)
+            if i_opt is .Some(n) {
+                let sk_val = if n > limit { std.i64.MAX } else if n < -limit { std.i64.MIN } else { n * 1000i64 }
+                return (trimmed, CellTone.Normal, SortKey.Num { val: sk_val })
+            }
+            let f_opt: Option<f64> = try std.num.parse_f64(trimmed)
+            if f_opt is .Some(f) {
+                let scaled = (f * 1000.0).to_i64()
+                return (trimmed, CellTone.Normal, SortKey.Num { val: scaled })
+            }
+            return (trimmed.clone(), CellTone.Normal, SortKey.Text { val: ascii_lower(trimmed) })
+        }
+        return ("-", CellTone.Quiet, SortKey.Missing)
+    }
+
+    if ctype == "quantity" {
+        let raw_opt = json_value_to_text(val)
+        let .Some(raw) = raw_opt else { return ("-", CellTone.Quiet, SortKey.Missing) }
+        let (disp, sk) = format_quantity(raw, spec.format)
+        let tone = if disp == "-" { CellTone.Quiet } else { CellTone.Normal }
+        return (disp, tone, sk)
+    }
+
+    if ctype == "status" {
+        let raw_opt = json_value_to_text(val)
+        let .Some(raw) = raw_opt else { return ("-", CellTone.Quiet, SortKey.Missing) }
+        let tone = tone_for_status(raw)
+        return (raw.clone(), tone, SortKey.Text { val: ascii_lower(raw) })
+    }
+
+    // Default: "text"
+    let raw_opt = json_value_to_text(val)
+    let .Some(raw) = raw_opt else { return ("-", CellTone.Quiet, SortKey.Missing) }
+    let fmt_low = if spec.format is .Some(f) { ascii_lower(f.trim()) } else { "" }
+    let disp = if fmt_low == "image-tag" {
+        format_image_tag(raw)
+    } else {
+        raw
+    }
+    let tone = if disp == "-" { CellTone.Quiet } else { CellTone.Normal }
+    (disp.clone(), tone, SortKey.Text { val: ascii_lower(disp) })
+}
+
+/// Converts a `CustomColumnSpec` into a `tui.kit.TableCol` with smart width and alignment defaults.
+pub fn table_col_for_custom(spec: CustomColumnSpec) -> tui.kit.TableCol {
+    let title = if spec.name.is_empty() { "COL" } else { spec.name.clone() }
+    let ctype = ascii_lower(spec.r#type.trim())
+    let tl = ascii_lower(title)
+
+    let align = if !spec.align.is_empty() {
+        let al = ascii_lower(spec.align.trim())
+        if al == "center" {
+            tui.TextAlign.Center
+        } else if al == "end" || al == "right" {
+            tui.TextAlign.End
+        } else {
+            tui.TextAlign.Start
+        }
+    } else if ctype == "number" || ctype == "quantity" || ctype == "time" {
+        tui.TextAlign.End
+    } else if ctype == "condition" {
+        tui.TextAlign.Center
+    } else {
+        tui.TextAlign.Start
+    }
+
+    let width = if spec.width > 0 {
+        let clamped = std.num.min(spec.width, 200u64)
+        tui.Sizing.fixed(clamped.to_u16())
+    } else if tl == "name" {
+        tui.Sizing.Fill
+    } else if ctype == "condition" {
+        tui.Sizing.fixed(9)
+    } else if ctype == "time" {
+        tui.Sizing.fixed(10)
+    } else if ctype == "number" || ctype == "quantity" {
+        tui.Sizing.fixed(10)
+    } else if ctype == "status" {
+        tui.Sizing.fixed(16)
+    } else {
+        let min_w = if title.len() + 2 > 14 { title.len() + 2 } else { 14u64 }
+        let capped = if min_w > 28 { 28u64 } else { min_w }
+        tui.Sizing.fixed(capped.to_u16())
+    }
+
+    tui.kit.TableCol { title, width, align }
+}
+
+/// Filters `view.columns` according to `wide_mode`.
+pub fn active_custom_columns(view: CustomViewConfig, wide_mode: bool) -> Vec<CustomColumnSpec> {
+    let out: Vec<CustomColumnSpec> = []
+    for i in 0u64..view.columns.len() {
+        let c = view.columns[i]
+        if !c.wide || wide_mode {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Finds the index of a column with matching header title (case-insensitive).
+pub fn find_col_index_by_title(cols: Vec<tui.kit.TableCol>, title_lower: str) -> Option<u64> {
+    for i in 0u64..cols.len() {
+        if ascii_lower(cols[i].title) == title_lower {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns the effective `TableCol` schema for `kind`, applying any matching `CustomViewConfig`.
+pub fn effective_columns_for_kind(
+    kind: ResourceKind,
+    all_namespaces: bool,
+    view_opt: Option<CustomViewConfig>,
+    wide_mode: bool,
+) -> Vec<tui.kit.TableCol> {
+    let .Some(view) = view_opt else {
+        return columns_for_kind(kind, all_namespaces)
+    }
+    let active = active_custom_columns(view, wide_mode)
+    if view.replace {
+        let cols: Vec<tui.kit.TableCol> = []
+        if all_namespaces && kind.is_namespaced() {
+            cols.push(tui.kit.TableCol { title: "NAMESPACE", width: tui.Sizing.fixed(14) })
+        }
+        for i in 0u64..active.len() {
+            cols.push(table_col_for_custom(active[i]))
+        }
+        return cols
+    }
+
+    // Overlay mode: start with built-in columns, replace matching headers in-place,
+    // and insert new custom columns right before AGE (or append if no AGE column).
+    let base = columns_for_kind(kind, all_namespaces)
+    let extra: Vec<tui.kit.TableCol> = []
+    for i in 0u64..active.len() {
+        let tc = table_col_for_custom(active[i])
+        let tl = ascii_lower(tc.title)
+        if find_col_index_by_title(base, tl) is .Some(idx) {
+            base[idx] = tc
+        } else {
+            extra.push(tc)
+        }
+    }
+    if extra.is_empty() {
+        return base
+    }
+    let age_idx = find_col_index_by_title(base, "age")
+    let out: Vec<tui.kit.TableCol> = Vec.with_capacity(base.len() + extra.len())
+    if age_idx is .Some(ai) {
+        for i in 0u64..ai {
+            out.push(base[i].clone())
+        }
+        for j in 0u64..extra.len() {
+            out.push(extra[j].clone())
+        }
+        for i in ai..base.len() {
+            out.push(base[i].clone())
+        }
+    } else {
+        for i in 0u64..base.len() {
+            out.push(base[i].clone())
+        }
+        for j in 0u64..extra.len() {
+            out.push(extra[j].clone())
+        }
+    }
+    out
+}
+
+/// Projects one `kube.DynamicObject` into a `ResourceRow`, applying any matching `CustomViewConfig`.
+pub fn project_object_with_view(
+    kind: ResourceKind,
+    obj: kube.DynamicObject,
+    obj_idx: u64,
+    all_namespaces: bool,
+    now_secs: i64,
+    view_opt: Option<CustomViewConfig>,
+    wide_mode: bool,
+) -> ResourceRow {
+    let .Some(view) = view_opt else {
+        return project_object(kind, obj, obj_idx, all_namespaces, now_secs)
+    }
+    let active = active_custom_columns(view, wide_mode)
+    let ns = (obj.metadata.r#namespace ?? "").clone()
+    let name = (obj.metadata.name ?? "<unnamed>").clone()
+    let uid = (obj.metadata.uid ?? "$ns/$name").clone()
+
+    if view.replace {
+        let cells: Vec<str> = []
+        let tones: Vec<CellTone> = []
+        let sort_keys: Vec<SortKey> = []
+        if all_namespaces && kind.is_namespaced() {
+            cells.push(ns.clone())
+            tones.push(CellTone.Quiet)
+            sort_keys.push(SortKey.Text { val: ascii_lower(ns) })
+        }
+        for i in 0u64..active.len() {
+            let (val, tone, sk) = eval_custom_column(active[i], obj, now_secs)
+            cells.push(val)
+            tones.push(tone)
+            sort_keys.push(sk)
+        }
+        let search_blob = std.bytes.Bytes.with_capacity(64)
+        search_blob.push_str(ns)
+        search_blob.push_byte(0x20)
+        search_blob.push_str(name)
+        for ci in 0u64..cells.len() {
+            search_blob.push_byte(0x20)
+            search_blob.push_str(cells[ci])
+        }
+        let search_key = ascii_lower(search_blob.to_str() ?? "")
+        return ResourceRow { uid, r#namespace: ns, name, cells, tones, sort_keys, search_key, obj_idx }
+    }
+
+    // Overlay mode: project built-in row, replace matching headers in-place,
+    // and insert new custom columns before AGE.
+    let base_cols = columns_for_kind(kind, all_namespaces)
+    let base_row = project_object(kind, obj, obj_idx, all_namespaces, now_secs)
+    let cells = base_row.cells.clone()
+    let tones = base_row.tones.clone()
+    let sort_keys: Vec<SortKey> = Vec.with_capacity(cells.len())
+    for i in 0u64..cells.len() {
+        if i < base_row.sort_keys.len() {
+            sort_keys.push(base_row.sort_keys[i].clone())
+        } else {
+            sort_keys.push(SortKey.Text { val: ascii_lower(cells[i]) })
+        }
+    }
+
+    let extra_cells: Vec<str> = []
+    let extra_tones: Vec<CellTone> = []
+    let extra_sks: Vec<SortKey> = []
+
+    for i in 0u64..active.len() {
+        let spec = active[i]
+        let (val, tone, sk) = eval_custom_column(spec, obj, now_secs)
+        let tl = ascii_lower(if spec.name.is_empty() { "COL" } else { spec.name })
+        if find_col_index_by_title(base_cols, tl) is .Some(idx) {
+            if idx < cells.len() {
+                cells[idx] = val
+                tones[idx] = tone
+                sort_keys[idx] = sk
+            }
+        } else {
+            extra_cells.push(val)
+            extra_tones.push(tone)
+            extra_sks.push(sk)
+        }
+    }
+
+    let final_cells: Vec<str> = Vec.with_capacity(cells.len() + extra_cells.len())
+    let final_tones: Vec<CellTone> = Vec.with_capacity(tones.len() + extra_tones.len())
+    let final_sks: Vec<SortKey> = Vec.with_capacity(sort_keys.len() + extra_sks.len())
+
+    if !extra_cells.is_empty() {
+        let age_idx = find_col_index_by_title(base_cols, "age")
+        if age_idx is .Some(ai) {
+            for i in 0u64..ai {
+                final_cells.push(cells[i].clone())
+                final_tones.push(tones[i])
+                final_sks.push(sort_keys[i].clone())
+            }
+            for j in 0u64..extra_cells.len() {
+                final_cells.push(extra_cells[j].clone())
+                final_tones.push(extra_tones[j])
+                final_sks.push(extra_sks[j].clone())
+            }
+            for i in ai..cells.len() {
+                final_cells.push(cells[i].clone())
+                final_tones.push(tones[i])
+                final_sks.push(sort_keys[i].clone())
+            }
+        } else {
+            for i in 0u64..cells.len() {
+                final_cells.push(cells[i].clone())
+                final_tones.push(tones[i])
+                final_sks.push(sort_keys[i].clone())
+            }
+            for j in 0u64..extra_cells.len() {
+                final_cells.push(extra_cells[j].clone())
+                final_tones.push(extra_tones[j])
+                final_sks.push(extra_sks[j].clone())
+            }
+        }
+    } else {
+        for i in 0u64..cells.len() {
+            final_cells.push(cells[i].clone())
+            final_tones.push(tones[i])
+            final_sks.push(sort_keys[i].clone())
+        }
+    }
+
+    let search_blob = std.bytes.Bytes.with_capacity(64)
+    search_blob.push_str(ns)
+    search_blob.push_byte(0x20)
+    search_blob.push_str(name)
+    for ci in 0u64..final_cells.len() {
+        search_blob.push_byte(0x20)
+        search_blob.push_str(final_cells[ci])
+    }
+    let search_key = ascii_lower(search_blob.to_str() ?? "")
+
+    ResourceRow {
+        uid,
+        r#namespace: ns,
+        name,
+        cells: final_cells,
+        tones: final_tones,
+        sort_keys: final_sks,
+        search_key,
+        obj_idx,
+    }
+}
+
+/// Compares two `SortKey` values (missing values always sort after present values in ascending order).
+pub fn cmp_sort_key(a: SortKey, b: SortKey) -> Ordering {
+    match (a, b) {
+        (SortKey.Missing, SortKey.Missing) => Ordering.Equal,
+        (SortKey.Missing, _) => Ordering.Greater,
+        (_, SortKey.Missing) => Ordering.Less,
+        (SortKey.Num { val: av }, SortKey.Num { val: bv }) => {
+            if av < bv {
+                Ordering.Less
+            } else if av > bv {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        },
+        (SortKey.Text { val: av }, SortKey.Text { val: bv }) => av.cmp(bv),
+        (SortKey.Num { val: av }, SortKey.Text { val: bv }) => "$av".cmp(bv),
+        (SortKey.Text { val: av }, SortKey.Num { val: bv }) => av.cmp("$bv"),
+    }
+}

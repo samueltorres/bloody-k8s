@@ -1,0 +1,412 @@
+namespace bloody_k8s
+
+/// Thread-safe native libcurl HTTP/2 keep-alive + in-memory mTLS + gzip FFI service.
+pub shareable extern service CurlSys {
+    fn pool_new(
+        ca_pem: [u8],
+        cert_pem: [u8],
+        key_pem: [u8],
+        insecure_skip_verify: i32,
+    ) -> u64 = "bk8s_pool_new";
+    fn pool_retain(pool_handle: u64) = "bk8s_pool_retain";
+    fn pool_release(pool_handle: u64) = "bk8s_pool_release";
+    fn pool_free(pool_handle: u64) = "bk8s_pool_free";
+    fn pool_request(
+        pool_handle: u64,
+        method: [u8],
+        url: [u8],
+        headers_nul: [u8],
+        body: [u8],
+        connect_timeout_ms: i64,
+        total_timeout_ms: i64,
+        mut out_status: i32,
+        mut out_len: u64,
+        mut out_ok: i32,
+    ) -> u64 = "bk8s_pool_request";
+    fn pool_multi_get(
+        pool_handle: u64,
+        count: u64,
+        urls_nul: [u8],
+        headers_nul: [u8],
+        connect_timeout_ms: i64,
+        total_timeout_ms: i64,
+        mut out_bufs: [u64],
+        mut out_statuses: [i32],
+        mut out_lens: [u64],
+        mut out_oks: [i32],
+    ) = "bk8s_pool_multi_get";
+    fn buf_copy(buf_handle: u64, offset: u64, mut dst: [u8]) -> u64 = "bk8s_buf_copy";
+    fn buf_free(buf_handle: u64) = "bk8s_buf_free";
+}
+
+/// Creates a persistent native libcurl HTTP/2 connection pool for `tls_cfg`.
+pub fn curl_pool_create(tls_cfg: kube.TlsConfig) -> u64 needs { CurlSys } {
+    let empty: Vec<u8> = []
+    let ca_v = if tls_cfg.ca_pem is .Some(b) { b } else { empty.clone() }
+    let cert_v = if tls_cfg.client_cert_pem is .Some(b) { b } else { empty.clone() }
+    let key_v = if tls_cfg.client_key_pem is .Some(b) { b } else { empty }
+    let insec: i32 = if tls_cfg.insecure_skip_tls_verify { 1i32 } else { 0i32 }
+    CurlSys.pool_new(ca_v.view_of(), cert_v.view_of(), key_v.view_of(), insec)
+}
+
+/// Increments the reference count of a persistent libcurl pool.
+pub fn curl_pool_retain(pool: u64) needs { CurlSys } {
+    if pool != 0u64 {
+        CurlSys.pool_retain(pool)
+    }
+}
+
+/// Decrements the reference count of a persistent libcurl pool, freeing it at zero.
+pub fn curl_pool_release(pool: u64) needs { CurlSys } {
+    if pool != 0u64 {
+        CurlSys.pool_release(pool)
+    }
+}
+
+/// Destroys a persistent libcurl pool and wipes in-memory key material.
+pub fn curl_pool_destroy(pool_handle: u64) needs { CurlSys } {
+    if pool_handle != 0u64 {
+        CurlSys.pool_free(pool_handle)
+    }
+}
+
+@derive(Copy)
+priv struct NativeBodySlot {
+    buf_handle: u64,
+    total_len: u64,
+    cursor: u64,
+    alive: bool,
+}
+
+/// Shared body slot table for `FastCurlHttpClient`.
+pub struct NativePoolState {
+    pub pool_handle: u64,
+    pub slots: Vec<NativeBodySlot>,
+}
+
+pub fn NativePoolState.new(pool_handle: u64) -> NativePoolState {
+    NativePoolState { pool_handle, slots: [] }
+}
+
+/// Frees any remaining live native response buffers and clears the slot table.
+pub fn free_all_live(mut s: NativePoolState) needs { CurlSys } {
+    for i in 0u64..s.slots.len() {
+        if s.slots[i].alive && s.slots[i].buf_handle != 0u64 {
+            CurlSys.buf_free(s.slots[i].buf_handle)
+            s.slots[i].buf_handle = 0u64
+            s.slots[i].alive = false
+        }
+    }
+    s.slots.clear()
+}
+
+priv fn extract_req_body_bytes(body: http.ClientBody) -> Vec<u8> {
+    match body {
+        http.ClientBody.Empty => [],
+        http.ClientBody.Text { data } => std.bytes.of_str(data),
+        http.ClientBody.Json { data } => std.bytes.of_str(data),
+        http.ClientBody.Bytes { data } => data.clone(),
+    }
+}
+
+priv fn encode_nul_headers(hdrs: http.ClientHeaders) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let entries = hdrs.entries()
+    for i in 0u64..entries.len {
+        let h = entries[i]
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_bytes(h.value.view_of())
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_c_buf_all(buf_handle: u64, total_len: u64) -> Vec<u8> needs { CurlSys } {
+    if buf_handle == 0u64 || total_len == 0u64 {
+        return []
+    }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    let tmp: [u8; 32768] = [0u8; 32768]
+    let off = 0u64
+    while off < total_len {
+        let got = CurlSys.buf_copy(buf_handle, off, mut tmp)
+        if got == 0u64 {
+            break
+        }
+        out.push_bytes(tmp[0..got])
+        off += got
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_c_buf_chunk(buf_handle: u64, offset: u64, want: u64) -> Vec<u8> needs { CurlSys } {
+    if buf_handle == 0u64 || want == 0u64 {
+        return []
+    }
+    let out = std.bytes.Bytes.with_capacity(want)
+    let tmp: [u8; 32768] = [0u8; 32768]
+    let off = offset
+    let remaining = want
+    while remaining > 0u64 {
+        let step = if remaining < 32768u64 { remaining } else { 32768u64 }
+        let got = CurlSys.buf_copy(buf_handle, off, mut tmp[0..step])
+        if got == 0u64 {
+            break
+        }
+        out.push_bytes(tmp[0..got])
+        off += got
+        remaining -= got
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// High-performance `http.Client` layer backed by native persistent HTTP/2 keep-alive `libcurl`
+/// with in-memory mTLS (`*_BLOB`) and automatic gzip decompression.
+pub layer FastCurlHttpClient(state: std.sync.Shared<std.sync.Mutex<NativePoolState>>): http.Client
+    needs { CurlSys }
+{
+    let cap: http.BodyMintCap = http.next_client_issuer()
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let pool_handle = state.with_mutex { mut st => st.pool_handle }
+        let method_bytes = std.bytes.of_str(http.method_name(req.method))
+        let url_bytes = std.bytes.of_str(req.url)
+        let hdr_bytes = encode_nul_headers(req.headers)
+        let body_bytes = extract_req_body_bytes(req.body)
+
+        let status: i32 = 0i32
+        let resp_len: u64 = 0u64
+        let ok: i32 = 0i32
+        let buf_h = CurlSys.pool_request(
+            pool_handle,
+            method_bytes.view_of(),
+            url_bytes.view_of(),
+            hdr_bytes.view_of(),
+            body_bytes.view_of(),
+            10_000i64,
+            30_000i64,
+            mut status,
+            mut resp_len,
+            mut ok,
+        )
+
+        if ok == 0i32 {
+            let err_bytes = read_c_buf_all(buf_h, resp_len)
+            CurlSys.buf_free(buf_h)
+            let detail = std.text.from_utf8_slice(err_bytes.view_of()) ?? "libcurl transport error"
+            fail http.ClientError.Request {
+                method: req.method,
+                url: req.url.clone(),
+                kind: http.RequestError.Transport { detail },
+            }
+        }
+
+        let slot = state.with_mutex { mut st =>
+            let found: Option<u32> = .None
+            for i in 0u64..st.slots.len() {
+                if !st.slots[i].alive {
+                    st.slots[i] = NativeBodySlot {
+                        buf_handle: buf_h,
+                        total_len: resp_len,
+                        cursor: 0,
+                        alive: true,
+                    }
+                    found = .Some(i.to_u32())
+                    break
+                }
+            }
+            if found is .Some(idx) {
+                idx
+            } else {
+                let idx = st.slots.len().to_u32()
+                st.slots.push(NativeBodySlot {
+                    buf_handle: buf_h,
+                    total_len: resp_len,
+                    cursor: 0,
+                    alive: true,
+                })
+                idx
+            }
+        }
+        let hdrs = http.ClientHeaders.new()
+        let body = http.BodyHandle.mint(cap, slot, 1u32)
+        http.OpenedResponse.new(status.to_u16(), move hdrs, move body)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _gen)) = http.BodyHandle.parts(cap, handle) else {
+            fail http.ClientError.Request {
+                method: http.Method.Get,
+                url: "",
+                kind: http.RequestError.Transport { detail: "invalid body handle" },
+            }
+        }
+        let (buf_h, cur, total, alive) = state.with_mutex { mut st =>
+            let idx = slot.to_u64()
+            if idx >= st.slots.len() {
+                (0u64, 0u64, 0u64, false)
+            } else {
+                (st.slots[idx].buf_handle, st.slots[idx].cursor, st.slots[idx].total_len, st.slots[idx].alive)
+            }
+        }
+        if !alive || cur >= total {
+            return http.ClientBodyChunk { data: [], done: true }
+        }
+        let want = if max_bytes == 0u64 || max_bytes >= total - cur { total - cur } else { max_bytes }
+        let chunk = read_c_buf_chunk(buf_h, cur, want)
+        let next_cur = cur + chunk.len()
+        let done = next_cur >= total
+        state.with_mutex { mut st =>
+            let idx = slot.to_u64()
+            if idx < st.slots.len() {
+                st.slots[idx].cursor = next_cur
+            }
+        }
+        http.ClientBodyChunk { data: chunk, done }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        if http.BodyHandle.unpack(cap, move handle) is .Some((slot, _gen)) {
+            let buf_h = state.with_mutex { mut st =>
+                let idx = slot.to_u64()
+                if idx < st.slots.len() && st.slots[idx].alive {
+                    st.slots[idx].alive = false
+                    let h = st.slots[idx].buf_handle
+                    st.slots[idx].buf_handle = 0u64
+                    h
+                } else {
+                    0u64
+                }
+            }
+            if buf_h != 0u64 {
+                CurlSys.buf_free(buf_h)
+            }
+        }
+    }
+
+    fn execute_all(
+        reqs: [http.ClientRequest],
+        _max_in_flight: u64,
+    ) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let n = reqs.len
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = Vec.with_capacity(n)
+        if n == 0u64 {
+            return out
+        }
+        let pool_handle = state.with_mutex { mut st => st.pool_handle }
+
+        // Fast HTTP/2 multiplexed batch path for GET requests (up to 64 concurrent streams
+        // over ONE persistent TCP+TLS connection via CURLM + CURLPIPE_MULTIPLEX!)
+        // Only used when all requests share identical headers.
+        let all_get = n <= 64u64
+        let shared_hdr_bytes: Vec<u8> = []
+        if all_get {
+            for i in 0u64..n {
+                if !(reqs[i].method is http.Method.Get) {
+                    all_get = false
+                    break
+                }
+            }
+        }
+        if all_get {
+            shared_hdr_bytes = encode_nul_headers(reqs[0].headers)
+            for i in 1u64..n {
+                if encode_nul_headers(reqs[i].headers) != shared_hdr_bytes {
+                    all_get = false
+                    break
+                }
+            }
+        }
+        if all_get {
+            let urls_b = std.bytes.Bytes.new()
+            for i in 0u64..n {
+                urls_b.push_str(reqs[i].url)
+                urls_b.push_byte(0u8)
+            }
+            let urls_v = std.bytes.Bytes.into_vec(move urls_b)
+
+            let out_bufs: [u64; 64] = [0u64; 64]
+            let out_statuses: [i32; 64] = [0i32; 64]
+            let out_lens: [u64; 64] = [0u64; 64]
+            let out_oks: [i32; 64] = [0i32; 64]
+
+            CurlSys.pool_multi_get(
+                pool_handle,
+                n,
+                urls_v.view_of(),
+                shared_hdr_bytes.view_of(),
+                10_000i64,
+                30_000i64,
+                mut out_bufs[0..n],
+                mut out_statuses[0..n],
+                mut out_lens[0..n],
+                mut out_oks[0..n],
+            )
+
+            for i in 0u64..n {
+                let bytes = read_c_buf_all(out_bufs[i], out_lens[i])
+                CurlSys.buf_free(out_bufs[i])
+                if out_oks[i] == 0i32 {
+                    let detail = std.text.from_utf8_slice(bytes.view_of()) ?? "libcurl multi transport error"
+                    out.push(.Err(http.ClientError.Request {
+                        method: reqs[i].method,
+                        url: reqs[i].url.clone(),
+                        kind: http.RequestError.Transport { detail },
+                    }))
+                } else {
+                    out.push(.Ok(http.ClientResponse {
+                        status: out_statuses[i].to_u16(),
+                        headers: http.ClientHeaders.new(),
+                        body: bytes,
+                        method: reqs[i].method,
+                        url: reqs[i].url.clone(),
+                    }))
+                }
+            }
+            return out
+        }
+
+        for i in 0u64..n {
+            let req = reqs[i]
+            let method_bytes = std.bytes.of_str(http.method_name(req.method))
+            let url_bytes = std.bytes.of_str(req.url)
+            let hdr_bytes = encode_nul_headers(req.headers)
+            let body_bytes = extract_req_body_bytes(req.body)
+            let status: i32 = 0i32
+            let resp_len: u64 = 0u64
+            let ok: i32 = 0i32
+            let buf_h = CurlSys.pool_request(
+                pool_handle,
+                method_bytes.view_of(),
+                url_bytes.view_of(),
+                hdr_bytes.view_of(),
+                body_bytes.view_of(),
+                10_000i64,
+                30_000i64,
+                mut status,
+                mut resp_len,
+                mut ok,
+            )
+            let bytes = read_c_buf_all(buf_h, resp_len)
+            CurlSys.buf_free(buf_h)
+            if ok == 0i32 {
+                let detail = std.text.from_utf8_slice(bytes.view_of()) ?? "libcurl transport error"
+                out.push(.Err(http.ClientError.Request {
+                    method: req.method,
+                    url: req.url.clone(),
+                    kind: http.RequestError.Transport { detail },
+                }))
+            } else {
+                out.push(.Ok(http.ClientResponse {
+                    status: status.to_u16(),
+                    headers: http.ClientHeaders.new(),
+                    body: bytes,
+                    method: req.method,
+                    url: req.url.clone(),
+                }))
+            }
+        }
+        out
+    }
+}

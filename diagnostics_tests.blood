@@ -1,0 +1,142 @@
+namespace bloody_k8s
+
+priv fn diag_make_kind(group: str, version: str, kind: str, plural: str) -> ResourceKind {
+    ResourceKind {
+        api_resource: kube.ApiResource.new(group, version, kind, plural, kube.Scope.Namespaced),
+        singular: ascii_lower(kind),
+        short_names: [],
+        category: "test",
+    }
+}
+
+test "diagnose_object handles Argo CD Application health, sync, operationState, and conditions" {
+    let argo_kind = diag_make_kind("argoproj.io", "v1alpha1", "Application", "applications")
+
+    let degraded_app = kube.DynamicObject.new("payments-app", argo_kind.api_resource.clone())
+        .within("argocd")
+        .with_field(
+            "status",
+            "{\"health\":{\"status\":\"Degraded\",\"message\":\"Deployment payments-api is degraded\"},\"sync\":{\"status\":\"OutOfSync\"},\"operationState\":{\"phase\":\"Failed\",\"message\":\"one or more objects failed to apply\"},\"conditions\":[{\"type\":\"SyncError\",\"message\":\"manifest invalid\"}]}",
+        )
+    let rep = diagnose_object(argo_kind.clone(), degraded_app, [])
+    assert rep.health == Health.Failing
+    assert rep.findings.len() == 4
+    assert rep.findings[0].severity == Severity.Critical
+
+    let prog_app = kube.DynamicObject.new("rollout-app", argo_kind.api_resource.clone())
+        .within("argocd")
+        .with_field("status", "{\"health\":{\"status\":\"Progressing\"},\"sync\":{\"status\":\"Synced\"}}")
+    let prog_rep = diagnose_object(argo_kind, prog_app, [])
+    assert prog_rep.health == Health.Progressing
+    assert prog_rep.findings.len() == 1
+    assert prog_rep.findings[0].severity == Severity.Info
+}
+
+test "diagnose_pod inspects initContainerStatuses, phase Unknown, and ignores stale lastState on running ready pod" {
+    let pod_kind = diag_make_kind("", "v1", "Pod", "pods")
+
+    // 1. Failing initContainer
+    let init_fail = kube.DynamicObject.new("init-crash", pod_kind.api_resource.clone())
+        .within("default")
+        .with_field(
+            "status",
+            "{\"phase\":\"Pending\",\"initContainerStatuses\":[{\"name\":\"db-migrate\",\"ready\":false,\"restartCount\":2,\"state\":{\"waiting\":{\"reason\":\"CrashLoopBackOff\",\"message\":\"back-off\"}}}]}",
+        )
+    let init_rep = diagnose_object(pod_kind.clone(), init_fail, [])
+    assert init_rep.health == Health.Failing
+    assert init_rep.findings[0].severity == Severity.Critical
+    assert init_rep.headline.contains("init:db-migrate")
+
+    // 2. Phase Unknown -> Failing
+    let unknown_pod = kube.DynamicObject.new("lost-node-pod", pod_kind.api_resource.clone())
+        .within("default")
+        .with_field("status", "{\"phase\":\"Unknown\"}")
+    let unk_rep = diagnose_object(pod_kind.clone(), unknown_pod, [])
+    assert unk_rep.health == Health.Failing
+    assert unk_rep.findings[0].severity == Severity.Critical
+
+    // 3. Stale lastState.terminated on currently running & ready container must NOT elevate to Failing
+    let recovered_pod = kube.DynamicObject.new("recovered-pod", pod_kind.api_resource.clone())
+        .within("default")
+        .with_field(
+            "status",
+            "{\"phase\":\"Running\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}],\"containerStatuses\":[{\"name\":\"app\",\"ready\":true,\"restartCount\":1,\"state\":{\"running\":{\"startedAt\":\"2026-12-23T10:00:00Z\"}},\"lastState\":{\"terminated\":{\"reason\":\"OOMKilled\",\"exitCode\":137}}}]}",
+        )
+    let rec_rep = diagnose_object(pod_kind, recovered_pod, [])
+    assert rec_rep.health == Health.Healthy
+    assert rec_rep.findings.len() == 1
+    assert rec_rep.findings[0].severity == Severity.Warning
+}
+
+test "diagnose_gitops treats Flux Ready=Unknown as Progressing and elevates pending reconcile" {
+    let ks_kind = ResourceKind {
+        api_resource: kube.ApiResource.new("kustomize.toolkit.fluxcd.io", "v1", "Kustomization", "kustomizations", kube.Scope.Namespaced),
+        singular: "kustomization",
+        short_names: ["ks"],
+        category: "gitops",
+    }
+
+    let reconciling = kube.DynamicObject.new("apps", ks_kind.api_resource.clone())
+        .within("flux-system")
+        .with_field(
+            "status",
+            "{\"conditions\":[{\"type\":\"Ready\",\"status\":\"Unknown\",\"reason\":\"Progressing\",\"message\":\"Reconciliation in progress\"}]}",
+        )
+    let rep = diagnose_object(ks_kind.clone(), reconciling, [])
+    assert rep.health == Health.Progressing
+    assert rep.findings.len() == 1
+    assert rep.findings[0].severity == Severity.Info
+    assert rep.findings[0].title == "GitOps Ready=Unknown (Progressing)"
+
+    let pending_req = kube.DynamicObject.new("pending-apps", ks_kind.api_resource.clone())
+        .within("flux-system")
+        .with_field("status", "{\"lastHandledReconcileAt\":\"2026-12-23T10:00:00Z\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}")
+    pending_req.metadata.annotations.insert("reconcile.fluxcd.io/requestedAt", "2026-12-23T11:00:00Z")
+    let pend_rep = diagnose_object(ks_kind, pending_req, [])
+    assert pend_rep.health == Health.Progressing
+}
+
+test "diagnose_object checks StatefulSet, DaemonSet, ReplicaSet, Job, strict event namespace, and highest-severity headline" {
+    let sts_kind = diag_make_kind("apps", "v1", "StatefulSet", "statefulsets")
+    let ds_kind = diag_make_kind("apps", "v1", "DaemonSet", "daemonsets")
+    let job_kind = diag_make_kind("batch", "v1", "Job", "jobs")
+    let pod_kind = diag_make_kind("", "v1", "Pod", "pods")
+    let ev_ar = kube.ApiResource.new("", "v1", "Event", "events", kube.Scope.Namespaced)
+
+    let sts = kube.DynamicObject.new("pg", sts_kind.api_resource.clone())
+        .within("db")
+        .with_field("spec", "{\"replicas\":3}")
+        .with_field("status", "{\"readyReplicas\":2}")
+    assert diagnose_object(sts_kind, sts, []).health == Health.Degraded
+
+    let ds = kube.DynamicObject.new("node-exporter", ds_kind.api_resource.clone())
+        .within("monitoring")
+        .with_field("status", "{\"desiredNumberScheduled\":4,\"numberReady\":3,\"numberUnavailable\":1}")
+    assert diagnose_object(ds_kind, ds, []).health == Health.Degraded
+
+    let job = kube.DynamicObject.new("db-backup", job_kind.api_resource.clone())
+        .within("db")
+        .with_field("status", "{\"failed\":2,\"conditions\":[{\"type\":\"Failed\",\"status\":\"True\",\"reason\":\"BackoffLimitExceeded\",\"message\":\"Job reached backoff limit\"}]}")
+    let job_rep = diagnose_object(job_kind, job, [])
+    assert job_rep.health == Health.Failing
+    assert job_rep.findings[0].severity == Severity.Critical
+
+    // Highest-severity finding (Critical) must be chosen for headline even when Warning findings are emitted first
+    let pod = kube.DynamicObject.new("web-0", pod_kind.api_resource.clone())
+        .within("prod")
+        .with_field(
+            "status",
+            "{\"phase\":\"Pending\",\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"False\",\"reason\":\"Unschedulable\",\"message\":\"0/3 nodes available\"}]}",
+        )
+    let other_ns_ev = kube.DynamicObject.new("ev-other", ev_ar)
+        .within("staging")
+        .with_field("type", "\"Warning\"")
+        .with_field("reason", "\"FailedScheduling\"")
+        .with_field("message", "\"wrong ns\"")
+        .with_field("involvedObject", "{\"kind\":\"Pod\",\"name\":\"web-0\",\"namespace\":\"staging\"}")
+    let pod_rep = diagnose_object(pod_kind, pod, [other_ns_ev])
+    assert pod_rep.health == Health.Failing
+    assert pod_rep.warning_events.is_empty()
+    assert pod_rep.findings[0].severity == Severity.Critical
+    assert pod_rep.headline.contains("Scheduling blocked")
+}

@@ -1,0 +1,1251 @@
+namespace bloody_k8s
+
+/// Command sent from the TUI thread to the background Kubernetes cluster worker pool.
+@derive(std.Eq, std.Show)
+pub enum BackendCmd {
+    BootstrapMeta,
+    Discover,
+    List {
+        api_resource: kube.ApiResource,
+        r#namespace: Option<str>,
+        gen: u64,
+        prewarm: bool,
+        force_full: bool = false,
+    },
+    PrewarmBatch {
+        resources: Vec<kube.ApiResource>,
+        r#namespace: Option<str>,
+    },
+    FetchEvents {
+        r#namespace: Option<str>,
+    },
+    FetchLogs {
+        r#namespace: str,
+        pod_name: str,
+        tail_lines: i64,
+        container: Option<str> = .None,
+        previous: bool = false,
+        detail_gen: u64 = 0u64,
+    },
+    FetchWorkloadLogs {
+        pods: Vec<(str, str)>,
+        tail_lines: i64,
+        previous: bool = false,
+        title: str,
+        detail_gen: u64 = 0u64,
+    },
+    FetchWorkloadLogsAuto {
+        api_resource: kube.ApiResource,
+        r#namespace: str,
+        name: str,
+        tail_lines: i64,
+        previous: bool = false,
+        title: str,
+        detail_gen: u64 = 0u64,
+    },
+    RolloutRestart {
+        api_resource: kube.ApiResource,
+        r#namespace: Option<str>,
+        name: str,
+        restarted_at: str,
+    },
+    FetchRollout {
+        api_resource: kube.ApiResource,
+        r#namespace: Option<str>,
+        name: str,
+        detail_gen: u64 = 0u64,
+    },
+    FetchOne {
+        api_resource: kube.ApiResource,
+        r#namespace: Option<str>,
+        name: str,
+        target_view: u8,
+        detail_gen: u64 = 0u64,
+    },
+    Delete {
+        api_resource: kube.ApiResource,
+        r#namespace: Option<str>,
+        name: str,
+    },
+    ToggleSuspend {
+        api_resource: kube.ApiResource,
+        r#namespace: Option<str>,
+        name: str,
+        suspend: bool,
+    },
+    ToggleSuspendAuto {
+        api_resource: kube.ApiResource,
+        r#namespace: Option<str>,
+        name: str,
+        is_argo: bool,
+    },
+    Reconcile {
+        api_resource: kube.ApiResource,
+        r#namespace: Option<str>,
+        name: str,
+        requested_at: str,
+        with_source: bool = false,
+    },
+    Scale {
+        api_resource: kube.ApiResource,
+        r#namespace: Option<str>,
+        name: str,
+        replicas: i64,
+    },
+    ScaleDelta {
+        api_resource: kube.ApiResource,
+        r#namespace: Option<str>,
+        name: str,
+        delta: i64,
+    },
+    SwitchContext {
+        context_name: str,
+    },
+    SetReadOnly {
+        read_only: bool,
+    },
+}
+
+/// Asynchronous reply sent from the background cluster worker pool back to the TUI.
+@derive(std.Eq, std.Show)
+pub enum BackendReply {
+    MetaLoaded {
+        context_name: str,
+        contexts: Vec<str>,
+        server_version: str,
+        namespaces: Vec<str>,
+    },
+    DiscoveryLoaded {
+        discovery: kube.Discovery,
+    },
+    Listed {
+        plural: str,
+        cache_key: str,
+        gen: u64,
+        prewarm: bool,
+        append: bool,
+        done: bool,
+        elapsed_ms: u64,
+        items: Vec<kube.DynamicObject>,
+    },
+    ListedTable {
+        plural: str,
+        cache_key: str,
+        gen: u64,
+        prewarm: bool,
+        elapsed_ms: u64,
+        table: FastTableResult,
+    },
+    EventsLoaded {
+        events: Vec<kube.DynamicObject>,
+        events_ns: Option<str> = .None,
+    },
+    LogsLoaded {
+        pod_name: str,
+        lines: Vec<str>,
+        detail_gen: u64 = 0u64,
+    },
+    ObjectLoaded {
+        obj: kube.DynamicObject,
+        target_view: u8,
+        detail_gen: u64 = 0u64,
+    },
+    RolloutLoaded {
+        deploy: kube.DynamicObject,
+        replicasets: Vec<kube.DynamicObject>,
+        r#namespace: Option<str>,
+        detail_gen: u64 = 0u64,
+    },
+    ContextSwitched {
+        context_name: str,
+    },
+    Mutated {
+        message: str,
+        refresh: bool,
+    },
+    Error {
+        message: str,
+    },
+}
+
+/// Canonical cache key for `(plural, namespace)`.
+pub fn resource_cache_key(plural: str, ns: Option<str>) -> str {
+    let ns_part = ns ?? "*"
+    "$plural|$ns_part"
+}
+
+/// Formats a `kube.Error` into a concise single-line user message.
+pub fn format_kube_error(err: kube.Error) -> str {
+    match err {
+        kube.Error.Api { status } => {
+            let msg = status.message.clone() ?? (status.reason.clone() ?? "Kubernetes API error")
+            if status.code is .Some(c) { "API $c: $msg" } else { "API error: $msg" }
+        }
+        kube.Error.Http { status, body } => {
+            let trimmed = body.trim()
+            if trimmed.is_empty() { "HTTP $status" } else { "HTTP $status: $trimmed" }
+        }
+        kube.Error.Transport { detail } => "Transport error: $detail"
+        kube.Error.Json { detail } => "JSON error: $detail"
+        kube.Error.Yaml { detail } => "YAML error: $detail"
+        kube.Error.Io { detail } => "I/O error: $detail"
+        kube.Error.Config { detail } => "Config error: $detail"
+        kube.Error.InvalidRequest { detail } => "Invalid request: $detail"
+        kube.Error.ReadOnly { method, path } => "Blocked by --readonly ($method $path)"
+    }
+}
+
+/// Creates a `kube.Api<kube.DynamicObject>` for either a specific namespace or all namespaces.
+priv fn dynamic_api(
+    client: kube.Client,
+    ar: kube.ApiResource,
+    ns: Option<str>,
+) -> kube.Api<kube.DynamicObject> {
+    if ar.scope is kube.Scope.Namespaced {
+        if ns is .Some(n) {
+            if !n.is_empty() {
+                return kube.Api.namespaced_with<kube.DynamicObject>(client, n, ar)
+            }
+        }
+    }
+    kube.Api.all_with<kube.DynamicObject>(client, ar)
+}
+
+priv const K8S_TABLE_ACCEPT: str =
+    "application/json;as=Table;v=v1;g=meta.k8s.io,application/json;as=Table;v=v1beta1;g=meta.k8s.io"
+
+/// Fetches ANY Kubernetes resource via server-side `Table` (`includeObject=Metadata`,
+/// `resourceVersion=0`) and parses it in a single zero-DOM `std.json.Cursor` pass.
+pub fn fetch_table_cursor_fast(
+    client: kube.Client,
+    ar: kube.ApiResource,
+    ns: Option<str>,
+) -> Option<(FastTableResult, u64)> needs { http.Client } {
+    let eff_ns: Option<str> = if ar.scope is kube.Scope.Namespaced {
+        if ns is .Some(n) {
+            if !n.is_empty() { .Some(n.clone()) } else { .None }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let include_ns = eff_ns.is_none() && (ar.scope is kube.Scope.Namespaced)
+    let path = ar.url_path(eff_ns)
+    // When namespace is already known (single-namespace or cluster-scoped), pass includeObject=None
+    // to strip managedFields & metadata completely (~90% smaller wire payload!).
+    let query = if include_ns {
+        "resourceVersion=0&includeObject=Metadata"
+    } else {
+        "resourceVersion=0&includeObject=None"
+    }
+    let req_res = try client.build_request(http.Method.Get, path, query, .None, .None)
+    let .Ok(req0) = req_res else { return .None }
+    let hdr_res = try req0.with_header("Accept", K8S_TABLE_ACCEPT)
+    let .Ok(req) = hdr_res else { return .None }
+    let open_res = try http.Client.open(req)
+    let .Ok(opened) = open_res else { return .None }
+    let (status, _hdrs, body_h) = opened.into_parts()
+    let raw = std.bytes.Bytes.new()
+    let h = body_h
+    loop () {
+        let ch_res = try http.Client.read_body(mut h, 262144u64)
+        let .Ok(chunk) = ch_res else {
+            if (try http.Client.close_body(move h)) is .Err(_) {}
+            return .None
+        }
+        if !chunk.data.is_empty() {
+            raw.push_bytes(chunk.data.view_of())
+        }
+        if chunk.done { break }
+    }
+    if (try http.Client.close_body(move h)) is .Err(_) {}
+    if status < 200u16 || status >= 300u16 {
+        return .None
+    }
+    let nbytes = raw.len()
+    let def_ns = eff_ns ?? ""
+    if parse_table_fast_cursor(raw.view_of(), ar, include_ns, def_ns) is .Some(res) {
+        .Some((res, nbytes))
+    } else {
+        .None
+    }
+}
+
+/// Fetches an entire batch of resources simultaneously as multiplexed HTTP/2 streams
+/// over ONE persistent TLS connection via `http.Client.execute_all`!
+pub fn fetch_tables_multiplexed(
+    client: kube.Client,
+    resources: Vec<kube.ApiResource>,
+    ns: Option<str>,
+) -> Vec<(str, str, FastTableResult)> needs { http.Client } {
+    let reqs: Vec<http.ClientRequest> = []
+    let metas: Vec<(kube.ApiResource, bool, str, str)> = []
+
+    for i in 0u64..resources.len() {
+        let ar = resources[i]
+        let eff_ns: Option<str> = if ar.scope is kube.Scope.Namespaced {
+            if ns is .Some(n) {
+                if !n.is_empty() { .Some(n.clone()) } else { .None }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let include_ns = eff_ns.is_none() && (ar.scope is kube.Scope.Namespaced)
+        let path = ar.url_path(eff_ns)
+        let query = if include_ns {
+            "resourceVersion=0&includeObject=Metadata"
+        } else {
+            "resourceVersion=0&includeObject=None"
+        }
+        let req_res = try client.build_request(http.Method.Get, path, query, .None, .None)
+        if req_res is .Ok(req0) {
+            let hdr_res = try req0.with_header("Accept", K8S_TABLE_ACCEPT)
+            if hdr_res is .Ok(req) {
+                let ck = resource_cache_key(ar.plural, eff_ns)
+                let def_ns = eff_ns ?? ""
+                reqs.push(move req)
+                metas.push((ar.clone(), include_ns, def_ns, ck))
+            }
+        }
+    }
+
+    let out: Vec<(str, str, FastTableResult)> = []
+    if reqs.is_empty() {
+        return out
+    }
+    let resps = http.Client.execute_all(reqs.view_of(), reqs.len())
+    for i in 0u64..resps.len() {
+        if i >= metas.len() { break }
+        if resps[i] is .Ok(resp) {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                let (ar, include_ns, def_ns, ck) = metas[i]
+                if parse_table_fast_cursor(resp.body.view_of(), ar, include_ns, def_ns) is .Some(tbl) {
+                    out.push((ar.plural.clone(), ck.clone(), tbl))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fetches one paginated slice of a dynamic resource list via `http.Client.open` + `read_body`,
+/// bypassing `http.ClientRequest`'s 8 MiB buffered cap and returning `(items, next_continue_token)`.
+priv fn fetch_list_page(
+    client: kube.Client,
+    ar: kube.ApiResource,
+    ns: Option<str>,
+    limit: u32,
+    continue_token: Option<str>,
+) -> (Vec<kube.DynamicObject>, Option<str>) needs { http.Client } fails { kube.Error } {
+    let eff_ns: Option<str> = if ar.scope is kube.Scope.Namespaced {
+        if ns is .Some(n) {
+            if !n.is_empty() { .Some(n.clone()) } else { .None }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let path = ar.url_path(eff_ns)
+    // Use resourceVersion=0 on first page (when no continue token) to read from apiserver watch cache!
+    let lp = kube.ListParams {
+        limit: .Some(limit),
+        continue_token: continue_token.clone(),
+        resource_version: if continue_token.is_none() { .Some("0") } else { .None },
+    }
+    let query = lp.to_query()
+    let req = client.build_request(http.Method.Get, path, query, .None, .None)?
+    let open_res = try http.Client.open(req)
+    let opened = match open_res {
+        .Ok(o) => o,
+        .Err(err) => fail kube.Error.from_http(err),
+    }
+    let (status, _hdrs, body_h) = opened.into_parts()
+    let raw = std.bytes.Bytes.new()
+    let h = body_h
+    loop () {
+        let ch_res = try http.Client.read_body(mut h, 262144u64)
+        let chunk = match ch_res {
+            .Ok(c) => c,
+            .Err(err) => {
+                if (try http.Client.close_body(move h)) is .Err(_) {}
+                fail kube.Error.from_http(err)
+            },
+        }
+        if !chunk.data.is_empty() {
+            raw.push_bytes(chunk.data.view_of())
+        }
+        if chunk.done { break }
+    }
+    if (try http.Client.close_body(move h)) is .Err(_) {}
+    let text = raw.to_str() ?? ""
+    if status < 200u16 || status >= 300u16 {
+        let st_res = try std.json.decode<kube.Status>(text)
+        if st_res is .Ok(st) {
+            fail kube.Error.Api { status: st }
+        }
+        fail kube.Error.Http { status, body: text }
+    }
+    let dec_res = try std.json.decode<kube.ObjectList<kube.DynamicObject>>(text)
+    match dec_res {
+        .Ok(list) => {
+            let next_tok: Option<str> = if list.metadata.continue_token is .Some(tok) {
+                if tok.is_empty() { .None } else { .Some(tok) }
+            } else {
+                .None
+            }
+            (list.items, next_tok)
+        },
+        .Err(err) => fail kube.Error.from_json(err),
+    }
+}
+
+priv fn page_limit_for(plural: str) -> u32 {
+    if plural == "secrets" || plural == "configmaps" {
+        50u32
+    } else {
+        250u32
+    }
+}
+
+/// Shared mutable cluster session state accessed concurrently by all worker pool tasks.
+priv struct SharedSession {
+    client: kube.Client,
+    context_name: str,
+    read_only: bool,
+    curl_pool: u64,
+    active_list_gen: u64,
+}
+
+/// Streams paginated resource chunks directly to the UI as each page arrives,
+/// aborting immediately if a newer `active_list_gen` supersedes this request.
+priv fn stream_list_paginated(
+    session: std.sync.Shared<std.sync.Mutex<SharedSession>>,
+    client: kube.Client,
+    ar: kube.ApiResource,
+    ns: Option<str>,
+    gen: u64,
+    prewarm: bool,
+    force_full: bool,
+    ui_sink: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+) needs { http.Client, std.sys.Clock, terminal.TermWakeSys } {
+    if !prewarm {
+        session.with_mutex { mut s =>
+            if gen > s.active_list_gen {
+                s.active_list_gen = gen
+            }
+        }
+    }
+    let limit = page_limit_for(ar.plural)
+    let ck = resource_cache_key(ar.plural, ns)
+
+    // Universal fast path: server-side Kubernetes Table (`includeObject=Metadata`,
+    // `resourceVersion=0`) parsed in one zero-DOM Cursor pass (10-50x smaller wire payload!).
+    // Skipped when `force_full` is set (e.g. resource has custom columns requiring spec/status JSON).
+    if !force_full {
+        let t0_tbl = std.sys.Clock.now()
+        if fetch_table_cursor_fast(client, ar, ns) is .Some((tbl, _nbytes)) {
+            let t1_tbl = std.sys.Clock.now()
+            let elapsed_ms = if t1_tbl > t0_tbl { (t1_tbl - t0_tbl) / 1_000_000u64 } else { 0u64 }
+            let _ = ui_sink.send(Msg.Backend {
+                reply: BackendReply.ListedTable {
+                    plural: ar.plural.clone(),
+                    cache_key: ck,
+                    gen,
+                    prewarm,
+                    elapsed_ms,
+                    table: tbl,
+                },
+            })
+            let _ = waker.wake()
+            return
+        }
+    }
+
+    let cont: Option<str> = .None
+    let page_idx = 0u64
+
+    loop () {
+        // Cancel mid-stream if the user already navigated to another resource/namespace
+        if !prewarm {
+            let cur_gen = session.with_mutex { mut s => s.active_list_gen }
+            if cur_gen != gen {
+                return
+            }
+        }
+
+        let t0 = std.sys.Clock.now()
+        let page_res = try fetch_list_page(client, ar, ns, limit, cont)
+        let t1 = std.sys.Clock.now()
+        let elapsed_ms = if t1 > t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+
+        match page_res {
+            .Ok((items, next_tok)) => {
+                let done = next_tok.is_none()
+                let _ = ui_sink.send(Msg.Backend {
+                    reply: BackendReply.Listed {
+                        plural: ar.plural.clone(),
+                        cache_key: ck.clone(),
+                        gen,
+                        prewarm,
+                        append: page_idx > 0u64,
+                        done,
+                        elapsed_ms,
+                        items,
+                    },
+                })
+                let _ = waker.wake()
+                if done {
+                    return
+                }
+                cont = next_tok
+                page_idx += 1u64
+            },
+            .Err(err) => {
+                if !prewarm {
+                    let _ = ui_sink.send(Msg.Backend {
+                        reply: BackendReply.Error { message: format_kube_error(err) },
+                    })
+                    let _ = waker.wake()
+                }
+                return
+            },
+        }
+    }
+}
+
+priv fn fetch_multi_pod_logs(
+    client: kube.Client,
+    pods: Vec<(str, str)>,
+    tail_lines: i64,
+    previous: bool,
+    title: str,
+    detail_gen: u64,
+) -> BackendReply needs { http.Client } {
+    let pod_ar = kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced)
+    let limit = if pods.len() > 8u64 { 8u64 } else { pods.len() }
+    let streams: Vec<(str, Vec<str>)> = []
+    let first_err: Option<str> = .None
+    for i in 0u64..limit {
+        let (pns, pname) = pods[i]
+        let eff_ns = if pns.is_empty() { "default" } else { pns.clone() }
+        let api = kube.Api.namespaced_with<kube.DynamicObject>(client, eff_ns, pod_ar)
+        let lp = kube.LogParams {
+            previous,
+            tail_lines: .Some(tail_lines),
+            timestamps: true,
+        }
+        let log_res = try api.logs(pname, lp)
+        match log_res {
+            .Ok(text) => {
+                if !text.is_empty() {
+                    streams.push((pname.clone(), text.lines()))
+                }
+            },
+            .Err(err) => {
+                if first_err.is_none() {
+                    first_err = .Some(format_kube_error(err))
+                }
+            },
+        }
+    }
+    let lines: Vec<str> = if streams.is_empty() {
+        if first_err is .Some(em) {
+            ["(no log output across ${limit} pod(s): $em)"]
+        } else {
+            ["(no log output across ${limit} pod(s))"]
+        }
+    } else {
+        merge_pod_log_streams(streams)
+    }
+    BackendReply.LogsLoaded { pod_name: title.clone(), lines, detail_gen }
+}
+
+/// Executes one read/mutate Kubernetes command over the active `http.Client` (HTTP/2 keep-alive + gzip).
+priv fn execute_cmd_http(
+    session: std.sync.Shared<std.sync.Mutex<SharedSession>>,
+    client: kube.Client,
+    loaded_kc: Option<kube.Kubeconfig>,
+    context_name: str,
+    read_only: bool,
+    cmd: BackendCmd,
+    ui_sink: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+) -> Option<BackendReply>
+    needs { http.Client, std.sys.Clock, terminal.TermWakeSys }
+{
+    let is_mutation = match cmd {
+        BackendCmd.Delete { .. }
+        | BackendCmd.Scale { .. }
+        | BackendCmd.ScaleDelta { .. }
+        | BackendCmd.RolloutRestart { .. }
+        | BackendCmd.ToggleSuspend { .. }
+        | BackendCmd.ToggleSuspendAuto { .. }
+        | BackendCmd.Reconcile { .. } => true,
+        _ => false,
+    }
+    if read_only && is_mutation {
+        return .Some(BackendReply.Error { message: "Read-only mode: mutation blocked" })
+    }
+
+    match cmd {
+        BackendCmd.BootstrapMeta => {
+            let contexts: Vec<str> = []
+            let eff_ctx = context_name.clone()
+            if loaded_kc is .Some(kc) {
+                contexts = kc.context_names()
+                if eff_ctx.is_empty() {
+                    eff_ctx = (kc.current_context ?? "default").clone()
+                }
+            }
+
+            let ver_str = "unknown"
+            let namespaces: Vec<str> = []
+
+            let v_req_res = try client.build_request(http.Method.Get, "/version", "", .None, .None)
+            let ns_req_res = try client.build_request(http.Method.Get, "/api/v1/namespaces", "resourceVersion=0", .None, .None)
+            if v_req_res is .Ok(v_req) && ns_req_res is .Ok(ns_req) {
+                let batch: Vec<http.ClientRequest> = [v_req, ns_req]
+                let resps = http.Client.execute_all(batch.view_of(), 2u64)
+                if resps.len() == 2u64 {
+                    if resps[0] is .Ok(vr) {
+                        if vr.status >= 200u16 && vr.status < 300u16 {
+                            let vtxt = std.text.from_utf8_slice(vr.body.view_of()) ?? ""
+                            let vd_res = try std.json.decode<kube.ServerVersion>(vtxt)
+                            if vd_res is .Ok(v) {
+                                ver_str = if !v.git_version.is_empty() { v.git_version } else { "${v.major}.${v.minor}" }
+                            }
+                        }
+                    }
+                    if resps[1] is .Ok(nr) {
+                        if nr.status >= 200u16 && nr.status < 300u16 {
+                            let ntxt = std.text.from_utf8_slice(nr.body.view_of()) ?? ""
+                            let nd_res = try std.json.decode<kube.ObjectList<kube.DynamicObject>>(ntxt)
+                            if nd_res is .Ok(ns_list) {
+                                for i in 0u64..ns_list.items.len() {
+                                    if ns_list.items[i].metadata.name is .Some(n) {
+                                        namespaces.push(n.clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            .Some(BackendReply.MetaLoaded {
+                context_name: eff_ctx,
+                contexts,
+                server_version: ver_str,
+                namespaces,
+            })
+        }
+        BackendCmd.Discover => {
+            let disc_res = try fast_discover(client)
+            match disc_res {
+                .Ok(discovery) => .Some(BackendReply.DiscoveryLoaded { discovery }),
+                .Err(_) => .None,
+            }
+        }
+        BackendCmd.List { api_resource, r#namespace, gen, prewarm, force_full } => {
+            if api_resource.group == "helm.sh" {
+                let t0 = std.sys.Clock.now()
+                let helm_res = list_helm_releases(client, r#namespace)
+                let t1 = std.sys.Clock.now()
+                let elapsed_ms = if t1 > t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+                match helm_res {
+                    .Ok(items) => {
+                        let ck = resource_cache_key(api_resource.plural, r#namespace)
+                        let _ = ui_sink.send(Msg.Backend {
+                            reply: BackendReply.Listed {
+                                plural: api_resource.plural.clone(),
+                                cache_key: ck,
+                                gen,
+                                prewarm,
+                                append: false,
+                                done: true,
+                                elapsed_ms,
+                                items,
+                            },
+                        })
+                        let _ = waker.wake()
+                        .None
+                    },
+                    .Err(msg) => .Some(BackendReply.Error { message: msg }),
+                }
+            } else {
+                stream_list_paginated(
+                    session,
+                    client,
+                    api_resource,
+                    r#namespace,
+                    gen,
+                    prewarm,
+                    force_full,
+                    ui_sink,
+                    waker,
+                )
+                .None
+            }
+        }
+        BackendCmd.PrewarmBatch { resources, r#namespace } => {
+            let t0 = std.sys.Clock.now()
+            let results = fetch_tables_multiplexed(client, resources, r#namespace)
+            let t1 = std.sys.Clock.now()
+            let elapsed_ms = if t1 > t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+            loop () {
+                let popped: Option<(str, str, FastTableResult)> = try results.pop()
+                let .Some((plural, ck, tbl)) = popped else { break }
+                let _ = ui_sink.send(Msg.Backend {
+                    reply: BackendReply.ListedTable {
+                        plural,
+                        cache_key: ck,
+                        gen: 0u64,
+                        prewarm: true,
+                        elapsed_ms,
+                        table: tbl,
+                    },
+                })
+            }
+            let _ = waker.wake()
+            .None
+        }
+        BackendCmd.FetchEvents { r#namespace } => {
+            let ev_ar = kube.ApiResource.new("", "v1", "Event", "events", kube.Scope.Namespaced)
+            let ev_res = try fetch_list_page(client, ev_ar, r#namespace, 200u32, .None)
+            match ev_res {
+                .Ok((items, _)) => .Some(BackendReply.EventsLoaded { events: items, events_ns: r#namespace.clone() }),
+                .Err(_) => .None,
+            }
+        }
+        BackendCmd.FetchLogs { r#namespace, pod_name, tail_lines, container, previous, detail_gen } => {
+            let pod_ar = kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced)
+            let api = kube.Api.namespaced_with<kube.DynamicObject>(client, r#namespace, pod_ar)
+            let lp = kube.LogParams {
+                container: container.clone(),
+                previous,
+                tail_lines: .Some(tail_lines),
+            }
+            let log_res = try api.logs(pod_name, lp)
+            let reply = match log_res {
+                .Ok(text) => {
+                    let lines: Vec<str> = if text.is_empty() { ["(no log output)"] } else { text.lines() }
+                    BackendReply.LogsLoaded { pod_name: pod_name.clone(), lines, detail_gen }
+                },
+                .Err(err) => BackendReply.Error { message: format_kube_error(err) },
+            }
+            .Some(reply)
+        }
+        BackendCmd.FetchWorkloadLogs { pods, tail_lines, previous, title, detail_gen } => {
+            .Some(fetch_multi_pod_logs(client, pods, tail_lines, previous, title, detail_gen))
+        }
+        BackendCmd.FetchWorkloadLogsAuto { api_resource, r#namespace, name, tail_lines, previous, title, detail_gen } => {
+            let eff_ns = if r#namespace.is_empty() { "default" } else { r#namespace.clone() }
+            let api = dynamic_api(client, api_resource, .Some(eff_ns.clone()))
+            let get_res = try api.get(name)
+            match get_res {
+                .Ok(wobj) => {
+                    let pod_ar = kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced)
+                    let pods_res = try fetch_list_page(client, pod_ar, .Some(eff_ns), 250u32, .None)
+                    match pods_res {
+                        .Ok((pods, _)) => {
+                            let matched = resolve_workload_pods(wobj, pods)
+                            if matched.is_empty() {
+                                .Some(BackendReply.LogsLoaded {
+                                    pod_name: title.clone(),
+                                    lines: ["(no matching pods found for $name)"],
+                                    detail_gen,
+                                })
+                            } else {
+                                .Some(fetch_multi_pod_logs(client, matched, tail_lines, previous, title, detail_gen))
+                            }
+                        },
+                        .Err(err) => .Some(BackendReply.Error { message: format_kube_error(err) }),
+                    }
+                },
+                .Err(err) => .Some(BackendReply.Error { message: format_kube_error(err) }),
+            }
+        }
+        BackendCmd.RolloutRestart { api_resource, r#namespace, name, restarted_at } => {
+            let api = dynamic_api(client, api_resource, r#namespace)
+            let body = build_rollout_restart_patch(restarted_at)
+            let patch_res = try api.patch(name, kube.PatchParams {}, kube.Patch.Merge { body })
+            let reply = match patch_res {
+                .Ok(_) => BackendReply.Mutated {
+                    message: "Triggered rollout restart for $name",
+                    refresh: true,
+                },
+                .Err(err) => BackendReply.Error { message: format_kube_error(err) },
+            }
+            .Some(reply)
+        }
+        BackendCmd.FetchRollout { api_resource, r#namespace, name, detail_gen } => {
+            let api = dynamic_api(client, api_resource, r#namespace)
+            let get_res = try api.get(name)
+            match get_res {
+                .Ok(deploy) => {
+                    let rs_ar = kube.ApiResource.new("apps", "v1", "ReplicaSet", "replicasets", kube.Scope.Namespaced)
+                    let eff_ns: Option<str> = if r#namespace.is_some() {
+                        r#namespace.clone()
+                    } else {
+                        deploy.metadata.r#namespace.clone()
+                    }
+                    let rs_res = try fetch_list_page(client, rs_ar, eff_ns, 200u32, .None)
+                    let replicasets: Vec<kube.DynamicObject> = match rs_res {
+                        .Ok((items, _)) => items,
+                        .Err(_) => [],
+                    }
+                    .Some(BackendReply.RolloutLoaded {
+                        deploy,
+                        replicasets,
+                        r#namespace: eff_ns,
+                        detail_gen,
+                    })
+                },
+                .Err(err) => .Some(BackendReply.Error { message: format_kube_error(err) }),
+            }
+        }
+        BackendCmd.FetchOne { api_resource, r#namespace, name, target_view, detail_gen } => {
+            let api = dynamic_api(client, api_resource, r#namespace)
+            let get_res = try api.get(name)
+            match get_res {
+                .Ok(obj) => .Some(BackendReply.ObjectLoaded { obj, target_view, detail_gen }),
+                .Err(err) => .Some(BackendReply.Error { message: format_kube_error(err) }),
+            }
+        }
+        BackendCmd.Delete { api_resource, r#namespace, name } => {
+            let api = dynamic_api(client, api_resource, r#namespace)
+            let del_res = try api.delete(name)
+            let reply = match del_res {
+                .Ok(_) => BackendReply.Mutated {
+                    message: "Deleted $name",
+                    refresh: true,
+                },
+                .Err(err) => BackendReply.Error { message: format_kube_error(err) },
+            }
+            .Some(reply)
+        }
+        BackendCmd.ToggleSuspend { api_resource, r#namespace, name, suspend } => {
+            let api = dynamic_api(client, api_resource, r#namespace)
+            let flag = if suspend { "true" } else { "false" }
+            let body = "{\"spec\":{\"suspend\":$flag}}"
+            let patch_res = try api.patch(name, kube.PatchParams {}, kube.Patch.Merge { body })
+            let reply = match patch_res {
+                .Ok(_) => {
+                    let verb = if suspend { "Suspended" } else { "Resumed" }
+                    BackendReply.Mutated { message: "$verb $name", refresh: true }
+                },
+                .Err(err) => BackendReply.Error { message: format_kube_error(err) },
+            }
+            .Some(reply)
+        }
+        BackendCmd.ToggleSuspendAuto { api_resource, r#namespace, name, is_argo } => {
+            let api = dynamic_api(client, api_resource, r#namespace)
+            let get_res = try api.get(name)
+            match get_res {
+                .Ok(obj) => {
+                    if is_argo {
+                        let is_auto = if parse_obj_field(obj, "spec") is .Some(sp) {
+                            if sp.get_view("syncPolicy") is .Some(pol) {
+                                if pol.get_view("automated") is .Some(av) {
+                                    !(av is std.json.Value.Null)
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                        let body = if is_auto {
+                            "{\"spec\":{\"syncPolicy\":{\"automated\":null}}}"
+                        } else {
+                            "{\"spec\":{\"syncPolicy\":{\"automated\":{}}}}"
+                        }
+                        let patch_res = try api.patch(name, kube.PatchParams {}, kube.Patch.Merge { body })
+                        match patch_res {
+                            .Ok(_) => {
+                                let verb = if is_auto { "Suspended" } else { "Resumed" }
+                                .Some(BackendReply.Mutated { message: "$verb $name", refresh: true })
+                            },
+                            .Err(err) => .Some(BackendReply.Error { message: format_kube_error(err) }),
+                        }
+                    } else {
+                        let cur_susp = if parse_obj_field(obj, "spec") is .Some(sp) {
+                            json_bool(sp, "suspend") ?? false
+                        } else {
+                            false
+                        }
+                        let next_susp = !cur_susp
+                        let flag = if next_susp { "true" } else { "false" }
+                        let body = "{\"spec\":{\"suspend\":$flag}}"
+                        let patch_res = try api.patch(name, kube.PatchParams {}, kube.Patch.Merge { body })
+                        match patch_res {
+                            .Ok(_) => {
+                                let verb = if next_susp { "Suspended" } else { "Resumed" }
+                                .Some(BackendReply.Mutated { message: "$verb $name", refresh: true })
+                            },
+                            .Err(err) => .Some(BackendReply.Error { message: format_kube_error(err) }),
+                        }
+                    }
+                },
+                .Err(err) => .Some(BackendReply.Error { message: format_kube_error(err) }),
+            }
+        }
+        BackendCmd.Reconcile { api_resource, r#namespace, name, requested_at, with_source } => {
+            let api = dynamic_api(client, api_resource, r#namespace)
+            let req_json = std.json.encode(requested_at)
+            let body = "{\"metadata\":{\"annotations\":{\"reconcile.fluxcd.io/requestedAt\":$req_json}}}"
+            if with_source {
+                if (try api.get(name)) is .Ok(obj) {
+                    if parse_obj_field(obj, "spec") is .Some(sp) {
+                        let sr_opt: Option<std.json.Value> = if sp.get_view("sourceRef") is .Some(sr) {
+                            .Some(sr.to_owned())
+                        } else if sp.get_view("chart") is .Some(ch) {
+                            if ch.get_view("spec") is .Some(csp) {
+                                if csp.get_view("sourceRef") is .Some(sr2) {
+                                    .Some(sr2.to_owned())
+                                } else {
+                                    .None
+                                }
+                            } else {
+                                .None
+                            }
+                        } else {
+                            .None
+                        }
+                        if sr_opt is .Some(sr) {
+                            let sk = json_str(sr, "kind") ?? ""
+                            let sn = json_str(sr, "name") ?? ""
+                            let fallback_ns = r#namespace ?? (obj.metadata.r#namespace ?? "default")
+                            let sns = json_str(sr, "namespace") ?? fallback_ns
+                            if !sk.is_empty() && !sn.is_empty() {
+                                if resolve_resource(default_catalog(), sk) is .Some(skind) {
+                                    let sapi = dynamic_api(client, skind.api_resource, .Some(sns.clone()))
+                                    if (try sapi.patch(sn, kube.PatchParams {}, kube.Patch.Merge { body: body.clone() })) is .Err(_) {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let patch_res = try api.patch(name, kube.PatchParams {}, kube.Patch.Merge { body })
+            let reply = match patch_res {
+                .Ok(_) => BackendReply.Mutated {
+                    message: "Reconciliation requested for $name",
+                    refresh: true,
+                },
+                .Err(err) => BackendReply.Error { message: format_kube_error(err) },
+            }
+            .Some(reply)
+        }
+        BackendCmd.Scale { api_resource, r#namespace, name, replicas } => {
+            let api = dynamic_api(client, api_resource, r#namespace)
+            let body = "{\"spec\":{\"replicas\":$replicas}}"
+            let scale_res = try api.patch(name, kube.PatchParams {}, kube.Patch.Merge { body })
+            let reply = match scale_res {
+                .Ok(_) => BackendReply.Mutated {
+                    message: "Scaled $name to $replicas replica(s)",
+                    refresh: true,
+                },
+                .Err(err) => BackendReply.Error { message: format_kube_error(err) },
+            }
+            .Some(reply)
+        }
+        BackendCmd.ScaleDelta { api_resource, r#namespace, name, delta } => {
+            let api = dynamic_api(client, api_resource, r#namespace)
+            let get_res = try api.get(name)
+            match get_res {
+                .Ok(obj) => {
+                    let cur = if parse_obj_field(obj, "spec") is .Some(sp) {
+                        json_i64(sp, "replicas") ?? 1i64
+                    } else {
+                        1i64
+                    }
+                    let next = if cur + delta < 0i64 { 0i64 } else { cur + delta }
+                    let body = "{\"spec\":{\"replicas\":$next}}"
+                    let scale_res = try api.patch(name, kube.PatchParams {}, kube.Patch.Merge { body })
+                    match scale_res {
+                        .Ok(_) => .Some(BackendReply.Mutated {
+                            message: "Scaled $name to $next replica(s)",
+                            refresh: true,
+                        }),
+                        .Err(err) => .Some(BackendReply.Error { message: format_kube_error(err) }),
+                    }
+                },
+                .Err(err) => .Some(BackendReply.Error { message: format_kube_error(err) }),
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Groups native Helm v3 release Secrets (`owner=helm`) into one `helm.sh/v3` `Release`
+/// `DynamicObject` per `(namespace, release_name)` with full revision history in `status.history`.
+pub fn helm_releases_from_secrets(secrets: Vec<kube.DynamicObject>) -> Vec<kube.DynamicObject> {
+    let grouped: Map<str, Vec<(i64, kube.DynamicObject)>> = Map.new()
+    for i in 0u64..secrets.len() {
+        let sec = secrets[i]
+        let owner = sec.metadata.labels.get_cloned("owner") ?? ""
+        let sec_type = if sec.data.get_cloned("type") is .Some(t) { t.replace("\"", "") } else { "" }
+        if owner != "helm" && sec_type != "helm.sh/release.v1" {
+            continue
+        }
+        let ns = (sec.metadata.r#namespace ?? "default").clone()
+        let rel_name = sec.metadata.labels.get_cloned("name") ?? (sec.metadata.name ?? "").clone()
+        if rel_name.is_empty() {
+            continue
+        }
+        let ver_str = sec.metadata.labels.get_cloned("version") ?? "0"
+        let rev: i64 = try { std.num.parse_i64(ver_str)? } catch { Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        let key = "$ns/$rel_name"
+        let bucket = grouped.get_cloned(key) ?? []
+        bucket.push((rev, sec.clone()))
+        grouped.insert(key, move bucket)
+    }
+
+    let ar = kube.ApiResource.new("helm.sh", "v3", "Release", "helm", kube.Scope.Namespaced)
+    let out: Vec<kube.DynamicObject> = []
+    let keys = grouped.keys_view()
+    for ki in 0u64..keys.len() {
+        let key = keys[ki]
+        let .Some(revs) = grouped.get_cloned(key) else { continue }
+        if revs.is_empty() { continue }
+        revs.sort_by { a, b =>
+            let (ra, _) = a
+            let (rb, _) = b
+            if ra > rb { Ordering.Less } else if ra < rb { Ordering.Greater } else { Ordering.Equal }
+        }
+        let (latest_rev, latest_sec) = revs[0]
+        let ns = (latest_sec.metadata.r#namespace ?? "default").clone()
+        let rel_name = latest_sec.metadata.labels.get_cloned("name") ?? (latest_sec.metadata.name ?? key)
+        let status_str = latest_sec.metadata.labels.get_cloned("status") ?? "unknown"
+        let modified_at = latest_sec.metadata.labels.get_cloned("modifiedAt") ?? ""
+
+        let hist_buf = std.bytes.Bytes.with_capacity(128)
+        hist_buf.push_byte(0x5B) // '['
+        for ri in 0u64..revs.len() {
+            if ri > 0 { hist_buf.push_byte(0x2C) }
+            let (rnum, rsec) = revs[ri]
+            let rstatus = rsec.metadata.labels.get_cloned("status") ?? "unknown"
+            let rmod = rsec.metadata.labels.get_cloned("modifiedAt") ?? ""
+            let rts = rsec.metadata.creation_timestamp ?? ""
+            let rstatus_j = std.json.encode(rstatus)
+            let rmod_j = std.json.encode(rmod)
+            let rts_j = std.json.encode(rts)
+            hist_buf.push_str("{\"revision\":$rnum,\"status\":$rstatus_j,\"modifiedAt\":$rmod_j,\"created\":$rts_j}")
+        }
+        hist_buf.push_byte(0x5D) // ']'
+        let hist_json = hist_buf.to_str() ?? "[]"
+
+        let status_j = std.json.encode(status_str)
+        let mod_j = std.json.encode(modified_at)
+        let status_json = "{\"status\":$status_j,\"revision\":$latest_rev,\"revisions\":${revs.len()},\"modifiedAt\":$mod_j,\"history\":$hist_json}"
+        let obj = kube.DynamicObject.new(rel_name, ar)
+            .within(ns)
+            .with_field("status", status_json)
+        let next_meta = obj.metadata
+        next_meta.uid = .Some("helm/$ns/$rel_name")
+        next_meta.creation_timestamp = latest_sec.metadata.creation_timestamp.clone()
+        next_meta.labels.insert("app.kubernetes.io/managed-by", "Helm")
+        next_meta.labels.insert("helm.sh/release-name", rel_name.clone())
+        next_meta.labels.insert("helm.sh/release-status", status_str)
+        obj.metadata = next_meta
+        out.push(obj)
+    }
+
+    out.sort_by { a, b =>
+        let na = (a.metadata.r#namespace ?? "")
+        let nb = (b.metadata.r#namespace ?? "")
+        let o = na.cmp(nb)
+        if !(o is Ordering.Equal) {
+            o
+        } else {
+            (a.metadata.name ?? "").cmp(b.metadata.name ?? "")
+        }
+    }
+    out
+}
+
+priv fn list_helm_releases(
+    client: kube.Client,
+    r#namespace: Option<str>,
+) -> Result<Vec<kube.DynamicObject>, str> needs { http.Client } {
+    let sec_ar = kube.ApiResource.new("", "v1", "Secret", "secrets", kube.Scope.Namespaced)
+    let api = dynamic_api(client, sec_ar, r#namespace)
+    let lp = kube.ListParams { label_selector: .Some("owner=helm") }
+    let list_res = try api.list(lp)
+    match list_res {
+        .Ok(lst) => .Ok(helm_releases_from_secrets(lst.items)),
+        .Err(err) => .Err(format_kube_error(err)),
+    }
+}
+
+priv fn handle_session_mutation(
+    session: std.sync.Shared<std.sync.Mutex<SharedSession>>,
+    loaded_kc: Option<kube.Kubeconfig>,
+    cmd: BackendCmd,
+) -> Option<BackendReply> needs { std.sys.Fs, std.sys.Process, CurlSys } {
+    match cmd {
+        BackendCmd.SwitchContext { context_name: next_ctx } => {
+            let .Some(kc) = loaded_kc else {
+                return .Some(BackendReply.Error { message: "No kubeconfig loaded for context switching" })
+            }
+            let ro = session.with_mutex { mut s => s.read_only }
+            let opts = kube.KubeconfigOptions { context: .Some(next_ctx.clone()) }
+            let cfg_res = try kc.to_config_with_exec(opts)
+            match cfg_res {
+                .Ok(cfg) => {
+                    let next_cfg = cfg.with_read_only(ro)
+                    let next_pool = curl_pool_create(next_cfg.tls)
+                    let next_client = kube.Client.new(next_cfg)
+                    let old_pool = session.with_mutex { mut s =>
+                        s.client = next_client
+                        s.context_name = next_ctx.clone()
+                        let op = s.curl_pool
+                        s.curl_pool = next_pool
+                        op
+                    }
+                    curl_pool_destroy(old_pool)
+                    .Some(BackendReply.ContextSwitched { context_name: next_ctx.clone() })
+                },
+                .Err(err) => .Some(BackendReply.Error { message: format_kube_error(err) }),
+            }
+        }
+        BackendCmd.SetReadOnly { read_only: ro } => {
+            session.with_mutex { mut s =>
+                let cur_cfg = s.client.config().to_owned()
+                s.client = kube.Client.new(cur_cfg.with_read_only(ro))
+                s.read_only = ro
+            }
+            let label = if ro { "enabled" } else { "disabled" }
+            .Some(BackendReply.Mutated { message: "Read-only mode $label", refresh: false })
+        }
+        _ => .None,
+    }
+}
+
+priv fn worker_loop(
+    session: std.sync.Shared<std.sync.Mutex<SharedSession>>,
+    loaded_kc: Option<kube.Kubeconfig>,
+    cmd_ch: std.sync.Channel<BackendCmd>,
+    ui_sink: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    CurlSys,
+    terminal.TermWakeSys,
+} {
+    loop () {
+        let cmd_res = try cmd_ch.recv()
+        let .Ok(cmd) = cmd_res else { break }
+
+        let reply_opt: Option<BackendReply> = if cmd is BackendCmd.SwitchContext { .. } || cmd is BackendCmd.SetReadOnly { .. } {
+            handle_session_mutation(session, loaded_kc, cmd)
+        } else {
+            let (client, ctx_name, pool_h, ro) = session.with_mutex { mut s =>
+                if s.curl_pool != 0u64 {
+                    curl_pool_retain(s.curl_pool)
+                }
+                (s.client.clone(), s.context_name.clone(), s.curl_pool, s.read_only)
+            }
+            let pool_state = std.sync.Shared.new_mutex(NativePoolState.new(pool_h))
+            let res = provide { FastCurlHttpClient(pool_state) } {
+                execute_cmd_http(session, client, loaded_kc, ctx_name, ro, cmd, ui_sink, waker)
+            }
+            pool_state.with_mutex { mut ps => free_all_live(mut ps) }
+            std.sync.Shared.release_mutex(move pool_state)
+            if pool_h != 0u64 {
+                curl_pool_release(pool_h)
+            }
+            res
+        }
+
+        if reply_opt is .Some(reply) {
+            let _ = ui_sink.send(Msg.Backend { reply })
+            let _ = waker.wake()
+        }
+    }
+}
+
+/// Runs a 6-worker concurrent MPMC pool backed by a shared persistent HTTP/2 keep-alive
+/// `libcurl` connection pool (in-memory mTLS + gzip + TCP_NODELAY).
+pub fn run_live_worker(
+    initial_client: kube.Client,
+    loaded_kc: Option<kube.Kubeconfig>,
+    initial_context: str,
+    initial_read_only: bool,
+    cmd_ch: std.sync.Channel<BackendCmd>,
+    ui_sink: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.tasks.Tasks,
+    CurlSys,
+    terminal.TermWakeSys,
+} {
+    let init_cfg = initial_client.config().to_owned().with_read_only(initial_read_only)
+    let init_pool = curl_pool_create(init_cfg.tls)
+    let init_client = kube.Client.new(init_cfg)
+
+    let session = std.sync.Shared.new_mutex(SharedSession {
+        client: init_client,
+        context_name: initial_context.clone(),
+        read_only: initial_read_only,
+        curl_pool: init_pool,
+        active_list_gen: 0,
+    })
+
+    scope {
+        let w1 = fork {
+            let s1 = session.share()
+            worker_loop(s1, loaded_kc, cmd_ch, ui_sink, waker)
+            std.sync.Shared.release_mutex(move s1)
+        }
+        let w2 = fork {
+            let s2 = session.share()
+            worker_loop(s2, loaded_kc, cmd_ch, ui_sink, waker)
+            std.sync.Shared.release_mutex(move s2)
+        }
+        let w3 = fork {
+            let s3 = session.share()
+            worker_loop(s3, loaded_kc, cmd_ch, ui_sink, waker)
+            std.sync.Shared.release_mutex(move s3)
+        }
+        let w4 = fork {
+            let s4 = session.share()
+            worker_loop(s4, loaded_kc, cmd_ch, ui_sink, waker)
+            std.sync.Shared.release_mutex(move s4)
+        }
+        let w5 = fork {
+            let s5 = session.share()
+            worker_loop(s5, loaded_kc, cmd_ch, ui_sink, waker)
+            std.sync.Shared.release_mutex(move s5)
+        }
+        let w6 = fork {
+            let s6 = session.share()
+            worker_loop(s6, loaded_kc, cmd_ch, ui_sink, waker)
+            std.sync.Shared.release_mutex(move s6)
+        }
+
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        std.tasks.Task.join_ok(move w3)
+        std.tasks.Task.join_ok(move w4)
+        std.tasks.Task.join_ok(move w5)
+        std.tasks.Task.join_ok(move w6)
+    }
+
+    let final_pool = session.with_mutex { mut s => s.curl_pool }
+    std.sync.Shared.release_mutex(move session)
+    curl_pool_destroy(final_pool)
+}

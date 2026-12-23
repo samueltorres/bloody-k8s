@@ -1,0 +1,153 @@
+namespace bloody_k8s
+
+test "triage_health_badge returns concise badges for every Health variant" {
+    assert triage_health_badge(Health.Failing) == "✖ FAIL"
+    assert triage_health_badge(Health.Degraded) == "▲ DEGR"
+    assert triage_health_badge(Health.Progressing) == "◐ PROG"
+    assert triage_health_badge(Health.Healthy) == "● OK"
+}
+
+test "build_triage_report scans demo cluster, skips excluded plurals, tallies health, and ranks by severity" {
+    let demo = DemoCluster.default()
+    let cat = default_catalog()
+    let events = demo.list("events", .None)
+
+    let report = build_triage_report(cat, demo.objects, events, .None, demo.now_secs)
+
+    // Excluded plurals (events, secrets, configmaps, namespaces) are not scanned
+    assert report.total_scanned == 28
+    assert report.failing_count == 7
+    assert report.degraded_count == 2
+    assert report.progressing_count == 0
+    assert report.healthy_count == 19
+    assert report.failing_count + report.degraded_count + report.progressing_count + report.healthy_count == report.total_scanned
+
+    // Only non-healthy (or warning-event) items are surfaced
+    assert report.items.len() == 9
+
+    // Highest urgency item is CrashLoopBackOff + OOMKilled checkout-worker pod (score 1135)
+    assert report.items[0].kind == "Pod"
+    assert report.items[0].plural == "pods"
+    assert report.items[0].r#namespace == "payments"
+    assert report.items[0].name == "checkout-worker-6d4c9f-m8q2l"
+    assert report.items[0].health == Health.Failing
+    assert report.items[0].severity_score == 1135
+    assert report.items[0].warning_event_count == 1
+
+    // Verify descending severity_score order and tie-breaking by kind, namespace, name
+    for i in 1u64..report.items.len() {
+        let prev = report.items[i - 1]
+        let cur = report.items[i]
+        assert prev.severity_score >= cur.severity_score
+        if prev.severity_score == cur.severity_score {
+            let cmp_k = prev.kind.cmp(cur.kind)
+            assert !(cmp_k is Ordering.Greater)
+        }
+    }
+
+    // Degraded Node worker-east-2 and ReplicaSet checkout-worker-6d4c9f appear after all Failing items
+    let second_last = report.items[report.items.len() - 2]
+    assert second_last.kind == "Node"
+    assert second_last.name == "worker-east-2"
+    assert second_last.health == Health.Degraded
+    assert second_last.severity_score == 515
+
+    let last = report.items[report.items.len() - 1]
+    assert last.kind == "ReplicaSet"
+    assert last.name == "checkout-worker-6d4c9f"
+    assert last.health == Health.Degraded
+    assert last.severity_score == 515
+}
+
+test "build_triage_report filters by active_namespace while keeping cluster-scoped resources" {
+    let demo = DemoCluster.default()
+    let cat = default_catalog()
+    let events = demo.list("events", .None)
+
+    // In 'default' namespace, all namespaced workloads are healthy, but cluster-scoped Node worker-east-2 is Degraded
+    let def_report = build_triage_report(cat, demo.objects, events, .Some("default"), demo.now_secs)
+    assert def_report.failing_count == 0
+    assert def_report.degraded_count == 1
+    assert def_report.items.len() == 1
+    assert def_report.items[0].kind == "Node"
+    assert def_report.items[0].name == "worker-east-2"
+
+    // In 'payments' namespace, failing payments workloads + degraded ReplicaSet + cluster-scoped Degraded node appear,
+    // while flux-system Kustomization is filtered out
+    let pay_report = build_triage_report(cat, demo.objects, events, .Some("payments"), demo.now_secs)
+    assert pay_report.failing_count == 6
+    assert pay_report.degraded_count == 2
+    for i in 0u64..pay_report.items.len() {
+        let ns = pay_report.items[i].r#namespace
+        assert ns.is_empty() || ns == "payments"
+    }
+}
+
+test "build_triage_report deduplicates objects by (plural, namespace, name) and handles Progressing pods" {
+    let cat = default_catalog()
+    let pod_ar = kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced)
+    let prog_pod = kube.DynamicObject.new("init-pod", pod_ar)
+        .within("staging")
+        .with_field(
+            "status",
+            "{\"phase\":\"Running\",\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"True\"},{\"type\":\"Ready\",\"status\":\"True\"}],\"containerStatuses\":[{\"name\":\"app\",\"ready\":false,\"restartCount\":0,\"state\":{\"waiting\":{\"reason\":\"ContainerCreating\"}}}]}",
+        )
+
+    let objects: Map<str, Vec<kube.DynamicObject>> = Map.new()
+    // Insert duplicate of the same (plural, namespace, name)
+    objects.insert("pods", [prog_pod.clone(), prog_pod])
+
+    let report = build_triage_report(cat, objects, [], .None, 0i64)
+    assert report.total_scanned == 1
+    assert report.progressing_count == 1
+    assert report.items.len() == 1
+    assert report.items[0].name == "init-pod"
+    assert report.items[0].health == Health.Progressing
+    // Base Progressing (100) + 1 Warning finding (15) = 115
+    assert report.items[0].severity_score == 115
+}
+
+test "build_triage_report caps warning-event score so Degraded never outranks Failing and parses CRD group/version" {
+    let cat = default_catalog()
+    let pod_ar = kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced)
+    let ev_ar = kube.ApiResource.new("", "v1", "Event", "events", kube.Scope.Namespaced)
+
+    let noisy_pod = kube.DynamicObject.new("noisy-degraded", pod_ar)
+        .within("default")
+        .with_field("status", "{\"phase\":\"Running\"}")
+    let failing_pod = kube.DynamicObject.new("hard-failing", pod_ar)
+        .within("default")
+        .with_field("status", "{\"phase\":\"Failed\"}")
+
+    // 150 Warning events targeting noisy-degraded would add 750 uncapped, pushing Degraded (500) over Failing (1000)
+    let events: Vec<kube.DynamicObject> = []
+    for i in 0u64..150u64 {
+        let ev = kube.DynamicObject.new("ev-$i", ev_ar)
+            .within("default")
+            .with_field("type", "\"Warning\"")
+            .with_field("reason", "\"ProbeFailed\"")
+            .with_field("message", "\"probe failed\"")
+            .with_field("involvedObject", "{\"kind\":\"Pod\",\"name\":\"noisy-degraded\",\"namespace\":\"default\"}")
+        events.push(ev)
+    }
+
+    // Argo CD Application CRD not in catalog: api_version "argoproj.io/v1alpha1" must parse group & route to Argo diagnostics
+    let argo_ar = kube.ApiResource.new("argoproj.io", "v1alpha1", "Application", "applications", kube.Scope.Namespaced)
+    let argo_app = kube.DynamicObject.new("payments-app", argo_ar)
+        .within("argocd")
+        .with_field("status", "{\"health\":{\"status\":\"Degraded\",\"message\":\"Deployment unhealthy\"},\"sync\":{\"status\":\"OutOfSync\"}}")
+
+    let objects: Map<str, Vec<kube.DynamicObject>> = Map.new()
+    objects.insert("pods", [noisy_pod, failing_pod])
+    objects.insert("applications", [argo_app])
+
+    let report = build_triage_report(cat, objects, events, .None, 0i64)
+    assert report.failing_count == 2
+    assert report.degraded_count == 1
+    // Failing items must rank ahead of noisy Degraded pod
+    assert report.items[0].health == Health.Failing
+    assert report.items[1].health == Health.Failing
+    assert report.items[2].name == "noisy-degraded"
+    assert report.items[2].health == Health.Degraded
+    assert report.items[2].severity_score == 615u64
+}

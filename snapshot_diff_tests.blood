@@ -1,0 +1,301 @@
+namespace bloody_k8s
+
+priv fn pod_snapshot(ns: Option<str>, rows: Vec<DiskRow>) -> DiskSnapshot {
+    DiskSnapshot {
+        plural: "pods",
+        ns: ns.clone(),
+        col_titles: ["NAMESPACE", "NAME", "READY", "STATUS", "RESTARTS", "AGE"],
+        rows: rows.clone(),
+    }
+}
+
+test "DiffChangeKind symbol and tone map Added, Removed, Modified" {
+    assert DiffChangeKind.Added.symbol() == "+"
+    assert DiffChangeKind.Added.tone() == CellTone.Ok
+    assert DiffChangeKind.Removed.symbol() == "-"
+    assert DiffChangeKind.Removed.tone() == CellTone.Danger
+    assert DiffChangeKind.Modified.symbol() == "~"
+    assert DiffChangeKind.Modified.tone() == CellTone.Warn
+}
+
+test "compute_snapshot_diff detects Added, Removed, Modified with deterministic ordering and summaries" {
+    let base = pod_snapshot(.None, [
+        DiskRow {
+            uid: "uid-old-1",
+            ns: "payments",
+            name: "old-worker",
+            cells: ["payments", "old-worker", "1/1", "Running", "0", "3h"],
+        },
+        DiskRow {
+            uid: "uid-old-2",
+            ns: "default",
+            name: "alpha-gone",
+            cells: ["default", "alpha-gone", "1/1", "Running", "0", "1h"],
+        },
+        DiskRow {
+            uid: "uid-api-v1",
+            ns: "default",
+            name: "api-0",
+            cells: ["default", "api-0", "0/1", "Pending", "0", "2m"],
+        },
+        DiskRow {
+            uid: "uid-steady",
+            ns: "default",
+            name: "steady-0",
+            cells: ["default", "steady-0", "1/1", "Running", "0", "5m"],
+        },
+    ])
+
+    let current = pod_snapshot(.None, [
+        DiskRow {
+            uid: "uid-new-1",
+            ns: "payments",
+            name: "new-job",
+            cells: ["payments", "new-job", "1/1", "Running", "0", "10s"],
+        },
+        DiskRow {
+            uid: "uid-new-2",
+            ns: "default",
+            name: "canary-0",
+            cells: ["default", "canary-0", "1/1", "Running", "0", "5s"],
+        },
+        // Recreated pod with a new UID but identical ns/name: matched as Modified, AGE ignored
+        DiskRow {
+            uid: "uid-api-v2",
+            ns: "default",
+            name: "api-0",
+            cells: ["default", "api-0", "0/1", "Running", "2", "14m"],
+        },
+        // Only AGE changed: counted as unchanged
+        DiskRow {
+            uid: "uid-steady",
+            ns: "default",
+            name: "steady-0",
+            cells: ["default", "steady-0", "1/1", "Running", "0", "17m"],
+        },
+    ])
+
+    let bookmark = SnapshotBookmark {
+        label: "pre-deploy",
+        captured_at_secs: 1700000000,
+        snapshot: base,
+    }
+
+    let report = compute_snapshot_diff(bookmark, current)
+
+    assert report.baseline_label == "pre-deploy"
+    assert report.plural == "pods"
+    assert report.r#namespace == .None
+    assert report.removed_count == 2
+    assert report.added_count == 2
+    assert report.modified_count == 1
+    assert report.unchanged_count == 1
+    assert report.changes.len() == 5
+
+    // Removed first, ordered by ns then name
+    assert report.changes[0].kind == DiffChangeKind.Removed
+    assert report.changes[0].r#namespace == "default"
+    assert report.changes[0].name == "alpha-gone"
+    assert report.changes[0].summary == "removed resource"
+    assert report.changes[0].cell_diffs.is_empty()
+
+    assert report.changes[1].kind == DiffChangeKind.Removed
+    assert report.changes[1].r#namespace == "payments"
+    assert report.changes[1].name == "old-worker"
+    assert report.changes[1].summary == "removed resource"
+
+    // Added second, ordered by ns then name
+    assert report.changes[2].kind == DiffChangeKind.Added
+    assert report.changes[2].r#namespace == "default"
+    assert report.changes[2].name == "canary-0"
+    assert report.changes[2].summary == "new resource"
+    assert report.changes[2].cell_diffs.is_empty()
+
+    assert report.changes[3].kind == DiffChangeKind.Added
+    assert report.changes[3].r#namespace == "payments"
+    assert report.changes[3].name == "new-job"
+    assert report.changes[3].summary == "new resource"
+
+    // Modified third, with crisp summary and AGE excluded from cell_diffs
+    let mod_row = report.changes[4]
+    assert mod_row.kind == DiffChangeKind.Modified
+    assert mod_row.r#namespace == "default"
+    assert mod_row.name == "api-0"
+    assert mod_row.summary == "STATUS: Pending -> Running, RESTARTS: 0 -> 2"
+    assert mod_row.cell_diffs.len() == 2
+    assert mod_row.cell_diffs[0] == CellDiff {
+        column: "STATUS",
+        before: "Pending",
+        after: "Running",
+    }
+    assert mod_row.cell_diffs[1] == CellDiff {
+        column: "RESTARTS",
+        before: "0",
+        after: "2",
+    }
+}
+
+test "compute_snapshot_diff ignores AGE-only changes as unchanged" {
+    let base = pod_snapshot(.Some("prod"), [
+        DiskRow {
+            uid: "u1",
+            ns: "prod",
+            name: "web-0",
+            cells: ["prod", "web-0", "1/1", "Running", "0", "1m"],
+        },
+        DiskRow {
+            uid: "u2-old",
+            ns: "prod",
+            name: "web-1",
+            cells: ["prod", "web-1", "1/1", "Running", "1", "45m"],
+        },
+    ])
+    let current = pod_snapshot(.Some("prod"), [
+        DiskRow {
+            uid: "u1",
+            ns: "prod",
+            name: "web-0",
+            cells: ["prod", "web-0", "1/1", "Running", "0", "25m"],
+        },
+        DiskRow {
+            uid: "u2-new",
+            ns: "prod",
+            name: "web-1",
+            cells: ["prod", "web-1", "1/1", "Running", "1", "1h10m"],
+        },
+    ])
+    let bookmark = SnapshotBookmark {
+        label: "t0",
+        captured_at_secs: 1700000100,
+        snapshot: base,
+    }
+    let report = compute_snapshot_diff(bookmark, current)
+
+    assert report.r#namespace == .Some("prod")
+    assert report.added_count == 0
+    assert report.removed_count == 0
+    assert report.modified_count == 0
+    assert report.unchanged_count == 2
+    assert report.changes.is_empty()
+}
+
+test "compute_snapshot_diff handles cluster-scoped rows and empty snapshots" {
+    let base_nodes = DiskSnapshot {
+        plural: "nodes",
+        ns: .None,
+        col_titles: ["NAME", "STATUS", "VERSION", "AGE"],
+        rows: [
+            DiskRow {
+                uid: "n1",
+                ns: "",
+                name: "node-a",
+                cells: ["node-a", "Ready", "v1.30.1", "10d"],
+            },
+            DiskRow {
+                uid: "n2",
+                ns: "",
+                name: "node-b",
+                cells: ["node-b", "Ready", "v1.30.1", "10d"],
+            },
+        ],
+    }
+    let cur_nodes = DiskSnapshot {
+        plural: "nodes",
+        ns: .None,
+        col_titles: ["NAME", "STATUS", "VERSION", "AGE"],
+        rows: [
+            DiskRow {
+                uid: "n1",
+                ns: "",
+                name: "node-a",
+                cells: ["node-a", "NotReady", "v1.30.1", "11d"],
+            },
+            DiskRow {
+                uid: "n3",
+                ns: "",
+                name: "node-c",
+                cells: ["node-c", "Ready", "v1.30.2", "5m"],
+            },
+        ],
+    }
+
+    let report = compute_snapshot_diff(
+        SnapshotBookmark {
+            label: "before-upgrade",
+            captured_at_secs: 1700000200,
+            snapshot: base_nodes,
+        },
+        cur_nodes,
+    )
+
+    assert report.plural == "nodes"
+    assert report.removed_count == 1
+    assert report.added_count == 1
+    assert report.modified_count == 1
+    assert report.unchanged_count == 0
+    assert report.changes.len() == 3
+    assert report.changes[0].kind == DiffChangeKind.Removed && report.changes[0].name == "node-b"
+    assert report.changes[1].kind == DiffChangeKind.Added && report.changes[1].name == "node-c"
+    assert report.changes[2].kind == DiffChangeKind.Modified
+    assert report.changes[2].name == "node-a"
+    assert report.changes[2].summary == "STATUS: Ready -> NotReady"
+
+    // Empty baseline and empty current snapshot
+    let empty_report = compute_snapshot_diff(
+        SnapshotBookmark {
+            label: "empty",
+            captured_at_secs: 0,
+            snapshot: DiskSnapshot { plural: "pods" },
+        },
+        DiskSnapshot { plural: "pods" },
+    )
+    assert empty_report.added_count == 0
+    assert empty_report.removed_count == 0
+    assert empty_report.modified_count == 0
+    assert empty_report.unchanged_count == 0
+    assert empty_report.changes.is_empty()
+}
+
+test "compute_snapshot_diff guards secrets plurals and formats empty cell diffs as <empty>" {
+    let sec_base = DiskSnapshot {
+        plural: "secrets",
+        ns: .Some("default"),
+        col_titles: ["NAMESPACE", "NAME", "TYPE"],
+        rows: [DiskRow { uid: "s1", ns: "default", name: "db-creds", cells: ["default", "db-creds", "Opaque"] }],
+    }
+    let sec_cur = DiskSnapshot {
+        plural: "secrets",
+        ns: .Some("default"),
+        col_titles: ["NAMESPACE", "NAME", "TYPE"],
+        rows: [DiskRow { uid: "s2", ns: "default", name: "api-key", cells: ["default", "api-key", "Opaque"] }],
+    }
+    let sec_rep = compute_snapshot_diff(
+        SnapshotBookmark { label: "b", captured_at_secs: 1, snapshot: sec_base },
+        sec_cur,
+    )
+    assert sec_rep.added_count == 0
+    assert sec_rep.removed_count == 0
+    assert sec_rep.modified_count == 0
+    assert sec_rep.unchanged_count == 0
+    assert sec_rep.changes.is_empty()
+
+    // Empty before/after cell values format as <empty>
+    let base = DiskSnapshot {
+        plural: "pods",
+        ns: .Some("default"),
+        col_titles: ["NAME", "IP", "NODE"],
+        rows: [DiskRow { uid: "p1", ns: "default", name: "web-0", cells: ["web-0", "", "node-1"] }],
+    }
+    let cur = DiskSnapshot {
+        plural: "pods",
+        ns: .Some("default"),
+        col_titles: ["NAME", "IP", "NODE"],
+        rows: [DiskRow { uid: "p1", ns: "default", name: "web-0", cells: ["web-0", "10.0.0.5", ""] }],
+    }
+    let rep = compute_snapshot_diff(
+        SnapshotBookmark { label: "t0", captured_at_secs: 1, snapshot: base },
+        cur,
+    )
+    assert rep.modified_count == 1
+    assert rep.changes[0].summary == "IP: <empty> -> 10.0.0.5, NODE: node-1 -> <empty>"
+}

@@ -1,0 +1,904 @@
+namespace bloody_k8s
+
+/// Light / Dark appearance preference (`Auto` follows OS / terminal background live).
+@derive(std.Eq, std.Show, Copy)
+pub enum AppearanceMode {
+    Auto,
+    Dark,
+    Light,
+}
+
+pub fn AppearanceMode.id(m: AppearanceMode) -> str {
+    match m {
+        AppearanceMode.Auto => "auto",
+        AppearanceMode.Dark => "dark",
+        AppearanceMode.Light => "light",
+    }
+}
+
+pub fn AppearanceMode.label(m: AppearanceMode, system_is_light: bool) -> str {
+    match m {
+        AppearanceMode.Auto => if system_is_light { "Auto (Light)" } else { "Auto (Dark)" },
+        AppearanceMode.Dark => "Dark",
+        AppearanceMode.Light => "Light",
+    }
+}
+
+pub fn AppearanceMode.next(m: AppearanceMode) -> AppearanceMode {
+    match m {
+        AppearanceMode.Auto => AppearanceMode.Dark,
+        AppearanceMode.Dark => AppearanceMode.Light,
+        AppearanceMode.Light => AppearanceMode.Auto,
+    }
+}
+
+pub fn parse_appearance(raw: str) -> AppearanceMode {
+    let low = ascii_lower(raw.trim())
+    if low == "light" || low == "day" {
+        AppearanceMode.Light
+    } else if low == "dark" || low == "night" {
+        AppearanceMode.Dark
+    } else {
+        AppearanceMode.Auto
+    }
+}
+
+/// Resolves whether the active UI should render in light mode.
+pub fn resolve_is_light(mode: AppearanceMode, system_is_light: bool) -> bool {
+    match mode {
+        AppearanceMode.Auto => system_is_light,
+        AppearanceMode.Dark => false,
+        AppearanceMode.Light => true,
+    }
+}
+
+/// Metadata for a built-in TUI theme family (each has both Dark and Light variants).
+@derive(std.Eq, std.Show)
+pub struct ThemeInfo {
+    pub id: str,
+    pub label: str,
+    pub description: str,
+}
+
+/// Extended Charm / Lip Gloss palette tokens for glamorous Bubble Tea-inspired styling.
+pub struct CharmPalette {
+    pub theme: tui.Theme,
+    pub brand_bg: tui.Color,
+    pub brand_fg: tui.Color,
+    pub pink: tui.Color,
+    pub lavender: tui.Color,
+    pub mint: tui.Color,
+    pub amber: tui.Color,
+    pub coral: tui.Color,
+    pub sky: tui.Color,
+    pub pill_bg: tui.Color,
+    pub pill_active_bg: tui.Color,
+    pub pill_active_fg: tui.Color,
+    pub subtle_bg: tui.Color,
+}
+
+/// Returns the ordered list of 14 built-in community theme families (every family supports Dark + Light).
+pub fn builtin_themes() -> Vec<ThemeInfo> {
+    [
+        ThemeInfo { id: "charm", label: "Charm", description: "Violet, bubblegum pink & mint (Dark + Light)" },
+        ThemeInfo { id: "catppuccin", label: "Catppuccin", description: "Mocha (Dark) · Latte (Light)" },
+        ThemeInfo { id: "tokyo-night", label: "Tokyo Night", description: "Night (Dark) · Day (Light)" },
+        ThemeInfo { id: "rose-pine", label: "Rosé Pine", description: "Main (Dark) · Dawn (Light)" },
+        ThemeInfo { id: "kanagawa", label: "Kanagawa", description: "Wave (Dark) · Lotus (Light)" },
+        ThemeInfo { id: "dracula", label: "Dracula", description: "Dracula (Dark) · Alucard (Light)" },
+        ThemeInfo { id: "nord", label: "Nord", description: "Polar Night (Dark) · Snow Storm (Light)" },
+        ThemeInfo { id: "gruvbox", label: "Gruvbox", description: "Gruvbox Dark · Gruvbox Light" },
+        ThemeInfo { id: "everforest", label: "Everforest", description: "Forest Dark · Soft Cream Light" },
+        ThemeInfo { id: "one-dark", label: "One", description: "One Dark Pro · One Light" },
+        ThemeInfo { id: "monokai-pro", label: "Monokai Pro", description: "Charcoal (Dark) · Paper (Light)" },
+        ThemeInfo { id: "ayu", label: "Ayu", description: "Ayu Dark · Ayu Light" },
+        ThemeInfo { id: "solarized", label: "Solarized", description: "Solarized Dark · Solarized Light" },
+        ThemeInfo { id: "vesper", label: "Vesper", description: "Minimal Pure Dark · Warm Paper Light" },
+    ]
+}
+
+/// Splits a user theme string into `(canonical_family_id, optional_explicit_appearance)`.
+/// For example, `"catppuccin-latte"` -> `("catppuccin", .Some(AppearanceMode.Light))`.
+pub fn split_theme_and_appearance(raw: str) -> (str, Option<AppearanceMode>) {
+    let low = ascii_lower(raw.trim())
+    if low == "catppuccin-latte" || low == "latte" {
+        return ("catppuccin", .Some(AppearanceMode.Light))
+    }
+    if low == "catppuccin-mocha" || low == "mocha" {
+        return ("catppuccin", .Some(AppearanceMode.Dark))
+    }
+    if low == "tokyo-night-day" || low == "tokyonight-day" || low == "tokyo-day" {
+        return ("tokyo-night", .Some(AppearanceMode.Light))
+    }
+    if low == "rose-pine-dawn" || low == "rosepine-dawn" || low == "dawn" {
+        return ("rose-pine", .Some(AppearanceMode.Light))
+    }
+    if low == "kanagawa-lotus" || low == "lotus" {
+        return ("kanagawa", .Some(AppearanceMode.Light))
+    }
+    if low == "kanagawa-wave" {
+        return ("kanagawa", .Some(AppearanceMode.Dark))
+    }
+    if low == "alucard" {
+        return ("dracula", .Some(AppearanceMode.Light))
+    }
+    if low == "gruvbox-light" {
+        return ("gruvbox", .Some(AppearanceMode.Light))
+    }
+    if low == "gruvbox-dark" {
+        return ("gruvbox", .Some(AppearanceMode.Dark))
+    }
+    if low == "everforest-light" {
+        return ("everforest", .Some(AppearanceMode.Light))
+    }
+    if low == "everforest-dark" {
+        return ("everforest", .Some(AppearanceMode.Dark))
+    }
+    if low == "one-light" || low == "onelight" {
+        return ("one-dark", .Some(AppearanceMode.Light))
+    }
+    if low == "one-dark" {
+        return ("one-dark", .Some(AppearanceMode.Dark))
+    }
+    if low == "ayu-light" {
+        return ("ayu", .Some(AppearanceMode.Light))
+    }
+    if low == "ayu-dark" {
+        return ("ayu", .Some(AppearanceMode.Dark))
+    }
+    if low == "solarized-light" {
+        return ("solarized", .Some(AppearanceMode.Light))
+    }
+    if low == "solarized-dark" {
+        return ("solarized", .Some(AppearanceMode.Dark))
+    }
+    (canonical_theme_id(low), .None)
+}
+
+/// Normalizes a theme name to a canonical built-in theme family ID (defaults to `"charm"`).
+pub fn canonical_theme_id(raw: str) -> str {
+    let low = ascii_lower(raw.trim())
+    if low == "catppuccin" || low == "catppuccin-mocha" || low == "catppuccin-latte" || low == "mocha" || low == "latte" {
+        return "catppuccin"
+    }
+    if low == "tokyo-night" || low == "tokyonight" || low == "tokyo" || low == "tokyo-night-day" || low == "tokyonight-day" || low == "tokyo-day" {
+        return "tokyo-night"
+    }
+    if low == "rose-pine" || low == "rosepine" || low == "rose" || low == "rose-pine-dawn" || low == "rosepine-dawn" || low == "dawn" {
+        return "rose-pine"
+    }
+    if low == "kanagawa" || low == "kanagawa-wave" || low == "kanagawa-lotus" || low == "lotus" {
+        return "kanagawa"
+    }
+    if low == "dracula" || low == "alucard" {
+        return "dracula"
+    }
+    if low == "nord" {
+        return "nord"
+    }
+    if low == "gruvbox" || low == "gruvbox-dark" || low == "gruvbox-light" {
+        return "gruvbox"
+    }
+    if low == "everforest" || low == "everforest-dark" || low == "everforest-light" {
+        return "everforest"
+    }
+    if low == "one-dark" || low == "onedark" || low == "one-dark-pro" || low == "one-light" || low == "onelight" || low == "one" {
+        return "one-dark"
+    }
+    if low == "monokai-pro" || low == "monokai" {
+        return "monokai-pro"
+    }
+    if low == "ayu" || low == "ayu-dark" || low == "ayu-light" {
+        return "ayu"
+    }
+    if low == "solarized" || low == "solarized-dark" || low == "solarized-light" {
+        return "solarized"
+    }
+    if low == "vesper" {
+        return "vesper"
+    }
+    "charm"
+}
+
+/// Parses a `#RRGGBB` or `RRGGBB` hex string into a 24-bit RGB integer.
+pub fn parse_hex_rgb(raw: str) -> Option<u32> {
+    let s = raw.trim()
+    let start = if s.starts_with("#") { 1u64 } else { 0u64 }
+    if s.len() - start != 6u64 {
+        return .None
+    }
+    let val = 0u32
+    for i in start..s.len() {
+        let b = s.byte(i)
+        let nib: u32 = if b >= 0x30u8 && b <= 0x39u8 {
+            (b - 0x30u8).to_u32()
+        } else if b >= 0x41u8 && b <= 0x46u8 {
+            (b - 0x41u8 + 10u8).to_u32()
+        } else if b >= 0x61u8 && b <= 0x66u8 {
+            (b - 0x61u8 + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        val = (val << 4) | nib
+    }
+    .Some(val)
+}
+
+priv fn c_color(depth: terminal.ColorDepth, hex: u32, p256: u8, a16: u8) -> tui.Color {
+    match depth {
+        terminal.ColorDepth.Truecolor => tui.Color.hex(hex),
+        terminal.ColorDepth.C256 => tui.Color.palette(p256),
+        terminal.ColorDepth.C16 => tui.Color.ansi(a16),
+        terminal.ColorDepth.Mono => tui.Color.default(),
+    }
+}
+
+priv fn override_hex(overrides: Map<str, str>, key: str, fallback: u32) -> u32 {
+    if overrides.get_view(key) is .Some(raw) {
+        if parse_hex_rgb(raw.to_owned()) is .Some(rgb) {
+            return rgb
+        }
+    }
+    fallback
+}
+
+/// Builds a `CharmPalette` for `(theme_id, light)` adapted to `depth`, applying any hex overrides from `custom_colors`.
+pub fn build_palette(
+    depth: terminal.ColorDepth,
+    theme_id: str,
+    light: bool,
+    custom_colors: Map<str, str>,
+) -> CharmPalette {
+    let id = canonical_theme_id(theme_id)
+
+    let base_h: u32 = 0x151520
+    let sunken_h: u32 = 0x0B0B11
+    let raised_h: u32 = 0x1E1E2E
+    let overlay_h: u32 = 0x181824
+    let selected_h: u32 = 0x2D234A
+    let brand_h: u32 = 0x7D56F4
+    let pink_h: u32 = 0xFF75B7
+    let lavender_h: u32 = 0xC4A7FF
+    let mint_h: u32 = 0x50FA7B
+    let amber_h: u32 = 0xFFB86C
+    let coral_h: u32 = 0xFF5F87
+    let sky_h: u32 = 0x79C0FF
+    let text_h: u32 = 0xEAEAF5
+    let title_h: u32 = 0xFFFFFF
+    let quiet_h: u32 = 0x9292B0
+    let faint_h: u32 = 0x525270
+    let border_h: u32 = 0x3A3A58
+    let focus_h: u32 = 0x7D56F4
+
+    if light {
+        // Default: Charm Light
+        base_h = 0xF7F6FC
+        sunken_h = 0xEAE7F5
+        raised_h = 0xEFEBF9
+        overlay_h = 0xFFFFFF
+        selected_h = 0xE2D9F9
+        brand_h = 0x7D56F4
+        pink_h = 0xD63384
+        lavender_h = 0x6244D4
+        mint_h = 0x0A8A58
+        amber_h = 0xC26A00
+        coral_h = 0xD92B5A
+        sky_h = 0x0969DA
+        text_h = 0x28263A
+        title_h = 0x141224
+        quiet_h = 0x5F5C7A
+        faint_h = 0x9592B0
+        border_h = 0xCEC8E6
+        focus_h = 0x7D56F4
+
+        if id == "catppuccin" {
+            // Catppuccin Latte
+            base_h = 0xEFF1F5
+            sunken_h = 0xDCE0E8
+            raised_h = 0xE6E9EF
+            overlay_h = 0xF5F7FA
+            selected_h = 0xDFD5F5
+            brand_h = 0x8839EF
+            pink_h = 0xD2479E
+            lavender_h = 0x7287FD
+            mint_h = 0x40A02B
+            amber_h = 0xDF8E1D
+            coral_h = 0xD20F39
+            sky_h = 0x04A5E5
+            text_h = 0x4C4F69
+            title_h = 0x1E1E2E
+            quiet_h = 0x6C6F85
+            faint_h = 0x9CA0B0
+            border_h = 0xBCC0CC
+            focus_h = 0x8839EF
+        } else if id == "tokyo-night" {
+            // Tokyo Night Day
+            base_h = 0xE1E2E7
+            sunken_h = 0xD0D2DB
+            raised_h = 0xD8DAE3
+            overlay_h = 0xEBECEF
+            selected_h = 0xC6D2F0
+            brand_h = 0x2E7DE9
+            pink_h = 0x9854F1
+            lavender_h = 0x2E7DE9
+            mint_h = 0x387068
+            amber_h = 0x8C6C3E
+            coral_h = 0xF52A65
+            sky_h = 0x007197
+            text_h = 0x3760BF
+            title_h = 0x1B2240
+            quiet_h = 0x6172B0
+            faint_h = 0x848CB5
+            border_h = 0xA8AECB
+            focus_h = 0x2E7DE9
+        } else if id == "rose-pine" {
+            // Rosé Pine Dawn
+            base_h = 0xFAF4ED
+            sunken_h = 0xEFE7DD
+            raised_h = 0xF2E9E1
+            overlay_h = 0xFFFBF5
+            selected_h = 0xE6DCF2
+            brand_h = 0x907AA9
+            pink_h = 0xB4637A
+            lavender_h = 0x907AA9
+            mint_h = 0x286983
+            amber_h = 0xC47B1E
+            coral_h = 0xB4637A
+            sky_h = 0x56949F
+            text_h = 0x575279
+            title_h = 0x2E2A47
+            quiet_h = 0x797593
+            faint_h = 0x9893A5
+            border_h = 0xDFDAD9
+            focus_h = 0x907AA9
+        } else if id == "kanagawa" {
+            // Kanagawa Lotus
+            base_h = 0xF2ECBC
+            sunken_h = 0xE5DDB0
+            raised_h = 0xEBE3B5
+            overlay_h = 0xF7F2CC
+            selected_h = 0xD7D0A8
+            brand_h = 0x766B90
+            pink_h = 0xB35B79
+            lavender_h = 0x624C83
+            mint_h = 0x6F894E
+            amber_h = 0xCC6D00
+            coral_h = 0xC84053
+            sky_h = 0x4D699B
+            text_h = 0x545464
+            title_h = 0x1F1F28
+            quiet_h = 0x716E61
+            faint_h = 0x9E9B89
+            border_h = 0xC7C09C
+            focus_h = 0x624C83
+        } else if id == "dracula" {
+            // Alucard (Dracula Light)
+            base_h = 0xFFFBEB
+            sunken_h = 0xF0EBD8
+            raised_h = 0xF5F0DF
+            overlay_h = 0xFFFFFF
+            selected_h = 0xE4D8F8
+            brand_h = 0x644AC9
+            pink_h = 0xA3144D
+            lavender_h = 0x644AC9
+            mint_h = 0x14710A
+            amber_h = 0xA34D14
+            coral_h = 0xCB3A2A
+            sky_h = 0x036A96
+            text_h = 0x1F1F1F
+            title_h = 0x0D0D0D
+            quiet_h = 0x5C5C6E
+            faint_h = 0x8F8FA3
+            border_h = 0xD6D0BD
+            focus_h = 0x644AC9
+        } else if id == "nord" {
+            // Nord Snow Storm
+            base_h = 0xECEFF4
+            sunken_h = 0xD8DEE9
+            raised_h = 0xE5E9F0
+            overlay_h = 0xF5F7FA
+            selected_h = 0xCBD6E6
+            brand_h = 0x5E81AC
+            pink_h = 0x9B598F
+            lavender_h = 0x5E81AC
+            mint_h = 0x4E7A48
+            amber_h = 0xA6741E
+            coral_h = 0xBF404D
+            sky_h = 0x3B7A8C
+            text_h = 0x2E3440
+            title_h = 0x1D222B
+            quiet_h = 0x4C566A
+            faint_h = 0x818C9E
+            border_h = 0xC4CCD9
+            focus_h = 0x5E81AC
+        } else if id == "gruvbox" {
+            // Gruvbox Light
+            base_h = 0xFBF1C7
+            sunken_h = 0xEBDBB2
+            raised_h = 0xF2E5BC
+            overlay_h = 0xF9F5D7
+            selected_h = 0xE5D5A8
+            brand_h = 0xB57614
+            pink_h = 0x8F3F71
+            lavender_h = 0x427B58
+            mint_h = 0x79740E
+            amber_h = 0xAF3A03
+            coral_h = 0xCC241D
+            sky_h = 0x076678
+            text_h = 0x3C3836
+            title_h = 0x1D2021
+            quiet_h = 0x665C54
+            faint_h = 0x928374
+            border_h = 0xBDAE93
+            focus_h = 0xB57614
+        } else if id == "everforest" {
+            // Everforest Light
+            base_h = 0xFDF6E3
+            sunken_h = 0xEFEBD4
+            raised_h = 0xF4F0D9
+            overlay_h = 0xFFFBEF
+            selected_h = 0xE6E2CC
+            brand_h = 0x8DA101
+            pink_h = 0xB84E8A
+            lavender_h = 0x35A77C
+            mint_h = 0x6E8200
+            amber_h = 0xB57A00
+            coral_h = 0xD64247
+            sky_h = 0x3A94C5
+            text_h = 0x5C6A72
+            title_h = 0x2D353B
+            quiet_h = 0x708089
+            faint_h = 0x939F91
+            border_h = 0xD3C6AA
+            focus_h = 0x8DA101
+        } else if id == "one-dark" {
+            // One Light
+            base_h = 0xFAFAFA
+            sunken_h = 0xEAEAEB
+            raised_h = 0xF0F0F1
+            overlay_h = 0xFFFFFF
+            selected_h = 0xDCE7FB
+            brand_h = 0x4078F2
+            pink_h = 0xA626A4
+            lavender_h = 0x4078F2
+            mint_h = 0x50A14F
+            amber_h = 0xC18401
+            coral_h = 0xE45649
+            sky_h = 0x0184BC
+            text_h = 0x383A42
+            title_h = 0x1E2026
+            quiet_h = 0x696C77
+            faint_h = 0xA0A1A7
+            border_h = 0xD3D4D8
+            focus_h = 0x4078F2
+        } else if id == "monokai-pro" {
+            // Monokai Light
+            base_h = 0xFAFAFA
+            sunken_h = 0xECECEE
+            raised_h = 0xF2F2F4
+            overlay_h = 0xFFFFFF
+            selected_h = 0xE9E2F8
+            brand_h = 0xE14775
+            pink_h = 0xE14775
+            lavender_h = 0x7058BE
+            mint_h = 0x269D69
+            amber_h = 0xB87700
+            coral_h = 0xD94826
+            sky_h = 0x1C8CA8
+            text_h = 0x2C292D
+            title_h = 0x141215
+            quiet_h = 0x6E6A70
+            faint_h = 0x9E9BA0
+            border_h = 0xD4D2D6
+            focus_h = 0x7058BE
+        } else if id == "ayu" {
+            // Ayu Light
+            base_h = 0xFCFCFC
+            sunken_h = 0xEFEFEF
+            raised_h = 0xF5F5F5
+            overlay_h = 0xFFFFFF
+            selected_h = 0xE3EEF8
+            brand_h = 0xE68A00
+            pink_h = 0x8F4EC6
+            lavender_h = 0x399EE6
+            mint_h = 0x6B8E00
+            amber_h = 0xD17A00
+            coral_h = 0xE65050
+            sky_h = 0x2B8CD1
+            text_h = 0x5C6166
+            title_h = 0x262A2E
+            quiet_h = 0x787B80
+            faint_h = 0xABB0B6
+            border_h = 0xD8DADF
+            focus_h = 0xE68A00
+        } else if id == "solarized" {
+            // Solarized Light
+            base_h = 0xFDF6E3
+            sunken_h = 0xEEE8D5
+            raised_h = 0xF5EEDB
+            overlay_h = 0xFFFAEC
+            selected_h = 0xE2DCC7
+            brand_h = 0x268BD2
+            pink_h = 0xD33682
+            lavender_h = 0x6C71C4
+            mint_h = 0x728500
+            amber_h = 0xA67A00
+            coral_h = 0xDC322F
+            sky_h = 0x2AA198
+            text_h = 0x586E75
+            title_h = 0x073642
+            quiet_h = 0x657B83
+            faint_h = 0x93A1A1
+            border_h = 0xD3CBB8
+            focus_h = 0x268BD2
+        } else if id == "vesper" {
+            // Vesper Light
+            base_h = 0xFAFAFA
+            sunken_h = 0xECECEC
+            raised_h = 0xF2F2F2
+            overlay_h = 0xFFFFFF
+            selected_h = 0xEFE3D8
+            brand_h = 0xB85D19
+            pink_h = 0xB85D19
+            lavender_h = 0x4A4A4A
+            mint_h = 0x0D8A70
+            amber_h = 0xB85D19
+            coral_h = 0xCC3333
+            sky_h = 0x0D8A70
+            text_h = 0x242424
+            title_h = 0x0A0A0A
+            quiet_h = 0x6B6B6B
+            faint_h = 0xA0A0A0
+            border_h = 0xD6D6D6
+            focus_h = 0xB85D19
+        }
+    } else {
+        // Dark presets (default: Charm Dark)
+        if id == "catppuccin" {
+            base_h = 0x1E1E2E
+            sunken_h = 0x11111B
+            raised_h = 0x2A2B3D
+            overlay_h = 0x181825
+            selected_h = 0x362C52
+            brand_h = 0xCBA6F7
+            pink_h = 0xF5C2E7
+            lavender_h = 0xB4BEFE
+            mint_h = 0xA6E3A1
+            amber_h = 0xFAB387
+            coral_h = 0xF38BA8
+            sky_h = 0x89DCEB
+            text_h = 0xCDD6F4
+            title_h = 0xFFFFFF
+            quiet_h = 0x9399B2
+            faint_h = 0x585B70
+            border_h = 0x45475A
+            focus_h = 0xCBA6F7
+        } else if id == "tokyo-night" {
+            base_h = 0x1A1B26
+            sunken_h = 0x13141C
+            raised_h = 0x24283B
+            overlay_h = 0x16161E
+            selected_h = 0x283457
+            brand_h = 0x7AA2F7
+            pink_h = 0xBB9AF7
+            lavender_h = 0x9AA5CE
+            mint_h = 0x9ECE6A
+            amber_h = 0xE0AF68
+            coral_h = 0xF7768E
+            sky_h = 0x7DCFFF
+            text_h = 0xC0CAF5
+            title_h = 0xFFFFFF
+            quiet_h = 0x787C99
+            faint_h = 0x414868
+            border_h = 0x3B4261
+            focus_h = 0x7AA2F7
+        } else if id == "rose-pine" {
+            base_h = 0x191724
+            sunken_h = 0x12101B
+            raised_h = 0x26233A
+            overlay_h = 0x1F1D2E
+            selected_h = 0x332D4A
+            brand_h = 0xC4A7E7
+            pink_h = 0xEBBCBA
+            lavender_h = 0xC4A7E7
+            mint_h = 0x9CCFD8
+            amber_h = 0xF6C177
+            coral_h = 0xEB6F92
+            sky_h = 0x31748F
+            text_h = 0xE0DEF4
+            title_h = 0xFFFFFF
+            quiet_h = 0x908CAA
+            faint_h = 0x6E6A86
+            border_h = 0x403D52
+            focus_h = 0xC4A7E7
+        } else if id == "kanagawa" {
+            base_h = 0x1F1F28
+            sunken_h = 0x16161D
+            raised_h = 0x2A2A37
+            overlay_h = 0x1A1A22
+            selected_h = 0x2D4F67
+            brand_h = 0x957FB8
+            pink_h = 0xD27E99
+            lavender_h = 0x957FB8
+            mint_h = 0x98BB6C
+            amber_h = 0xE6C384
+            coral_h = 0xE46876
+            sky_h = 0x7E9CD8
+            text_h = 0xDCD7BA
+            title_h = 0xF2ECBC
+            quiet_h = 0x9CABCA
+            faint_h = 0x727169
+            border_h = 0x363646
+            focus_h = 0x957FB8
+        } else if id == "dracula" {
+            base_h = 0x282A36
+            sunken_h = 0x1E1F29
+            raised_h = 0x343746
+            overlay_h = 0x21222C
+            selected_h = 0x44475A
+            brand_h = 0xBD93F9
+            pink_h = 0xFF79C6
+            lavender_h = 0xBD93F9
+            mint_h = 0x50FA7B
+            amber_h = 0xFFB86C
+            coral_h = 0xFF5555
+            sky_h = 0x8BE9FD
+            text_h = 0xF8F8F2
+            title_h = 0xFFFFFF
+            quiet_h = 0x9EA8C7
+            faint_h = 0x6272A4
+            border_h = 0x44475A
+            focus_h = 0xBD93F9
+        } else if id == "nord" {
+            base_h = 0x2E3440
+            sunken_h = 0x242933
+            raised_h = 0x3B4252
+            overlay_h = 0x272C36
+            selected_h = 0x434C5E
+            brand_h = 0x5E81AC
+            pink_h = 0xB48EAD
+            lavender_h = 0x88C0D0
+            mint_h = 0xA3BE8C
+            amber_h = 0xEBCB8B
+            coral_h = 0xBF616A
+            sky_h = 0x81A1C1
+            text_h = 0xECEFF4
+            title_h = 0xFFFFFF
+            quiet_h = 0x9BA7BC
+            faint_h = 0x616E88
+            border_h = 0x4C566A
+            focus_h = 0x88C0D0
+        } else if id == "gruvbox" {
+            base_h = 0x282828
+            sunken_h = 0x1D2021
+            raised_h = 0x3C3836
+            overlay_h = 0x242424
+            selected_h = 0x504945
+            brand_h = 0xD79921
+            pink_h = 0xD3869B
+            lavender_h = 0x8EC07C
+            mint_h = 0xB8BB26
+            amber_h = 0xFABD2F
+            coral_h = 0xFB4934
+            sky_h = 0x83A598
+            text_h = 0xEBDBB2
+            title_h = 0xFBF1C7
+            quiet_h = 0xA89984
+            faint_h = 0x665C54
+            border_h = 0x504945
+            focus_h = 0xD79921
+        } else if id == "everforest" {
+            base_h = 0x2D353B
+            sunken_h = 0x232A2E
+            raised_h = 0x343F44
+            overlay_h = 0x272E33
+            selected_h = 0x3D484D
+            brand_h = 0xA7C080
+            pink_h = 0xD699B6
+            lavender_h = 0x83C092
+            mint_h = 0xA7C080
+            amber_h = 0xDBBC7F
+            coral_h = 0xE67E80
+            sky_h = 0x7FBBB3
+            text_h = 0xD3C6AA
+            title_h = 0xEFE6D2
+            quiet_h = 0x9DA9A0
+            faint_h = 0x7A8478
+            border_h = 0x475258
+            focus_h = 0xA7C080
+        } else if id == "one-dark" {
+            base_h = 0x282C34
+            sunken_h = 0x1E222A
+            raised_h = 0x313640
+            overlay_h = 0x21252B
+            selected_h = 0x3A4150
+            brand_h = 0x61AFEF
+            pink_h = 0xC678DD
+            lavender_h = 0x61AFEF
+            mint_h = 0x98C379
+            amber_h = 0xE5C07B
+            coral_h = 0xE06C75
+            sky_h = 0x56B6C2
+            text_h = 0xABB2BF
+            title_h = 0xE6EDF3
+            quiet_h = 0x828997
+            faint_h = 0x5C6370
+            border_h = 0x3E4451
+            focus_h = 0x61AFEF
+        } else if id == "monokai-pro" {
+            base_h = 0x2D2A2E
+            sunken_h = 0x221F22
+            raised_h = 0x3B383E
+            overlay_h = 0x272428
+            selected_h = 0x49454E
+            brand_h = 0xFF6188
+            pink_h = 0xFF6188
+            lavender_h = 0xAB9DF2
+            mint_h = 0xA9DC76
+            amber_h = 0xFFD866
+            coral_h = 0xFC9867
+            sky_h = 0x78DCE8
+            text_h = 0xFCFCFA
+            title_h = 0xFFFFFF
+            quiet_h = 0x939293
+            faint_h = 0x727072
+            border_h = 0x4E4A52
+            focus_h = 0xAB9DF2
+        } else if id == "ayu" {
+            base_h = 0x0D1017
+            sunken_h = 0x080A0F
+            raised_h = 0x161B24
+            overlay_h = 0x10141C
+            selected_h = 0x1E2738
+            brand_h = 0xFFB454
+            pink_h = 0xD2A6FF
+            lavender_h = 0x59C2FF
+            mint_h = 0xAAD94C
+            amber_h = 0xFFB454
+            coral_h = 0xF07178
+            sky_h = 0x39BAE6
+            text_h = 0xBFBDB6
+            title_h = 0xE6E1CF
+            quiet_h = 0x7F8898
+            faint_h = 0x4D5566
+            border_h = 0x252C3B
+            focus_h = 0xFFB454
+        } else if id == "solarized" {
+            base_h = 0x002B36
+            sunken_h = 0x00212B
+            raised_h = 0x073642
+            overlay_h = 0x042F3A
+            selected_h = 0x0B4454
+            brand_h = 0x268BD2
+            pink_h = 0xD33682
+            lavender_h = 0x6C71C4
+            mint_h = 0x859900
+            amber_h = 0xB58900
+            coral_h = 0xDC322F
+            sky_h = 0x2AA198
+            text_h = 0x93A1A1
+            title_h = 0xFDF6E3
+            quiet_h = 0x657B83
+            faint_h = 0x586E75
+            border_h = 0x144A59
+            focus_h = 0x268BD2
+        } else if id == "vesper" {
+            base_h = 0x101010
+            sunken_h = 0x080808
+            raised_h = 0x1C1C1C
+            overlay_h = 0x141414
+            selected_h = 0x282422
+            brand_h = 0xFFC799
+            pink_h = 0xFFC799
+            lavender_h = 0xD4D4D4
+            mint_h = 0x99FFE4
+            amber_h = 0xFFC799
+            coral_h = 0xFF8080
+            sky_h = 0x99FFE4
+            text_h = 0xE6E6E6
+            title_h = 0xFFFFFF
+            quiet_h = 0x8B8B8B
+            faint_h = 0x505050
+            border_h = 0x2E2E2E
+            focus_h = 0xFFC799
+        }
+    }
+
+    // Apply optional user hex overrides from config.json
+    if !custom_colors.is_empty() {
+        base_h = override_hex(custom_colors, "base", base_h)
+        sunken_h = override_hex(custom_colors, "sunken", sunken_h)
+        raised_h = override_hex(custom_colors, "raised", raised_h)
+        overlay_h = override_hex(custom_colors, "overlay", overlay_h)
+        selected_h = override_hex(custom_colors, "selected", selected_h)
+        brand_h = override_hex(custom_colors, "brand_bg", brand_h)
+        pink_h = override_hex(custom_colors, "pink", pink_h)
+        lavender_h = override_hex(custom_colors, "lavender", lavender_h)
+        mint_h = override_hex(custom_colors, "mint", mint_h)
+        amber_h = override_hex(custom_colors, "amber", amber_h)
+        coral_h = override_hex(custom_colors, "coral", coral_h)
+        sky_h = override_hex(custom_colors, "sky", sky_h)
+        text_h = override_hex(custom_colors, "text", text_h)
+        title_h = override_hex(custom_colors, "title", title_h)
+        quiet_h = override_hex(custom_colors, "quiet", quiet_h)
+        faint_h = override_hex(custom_colors, "faint", faint_h)
+        border_h = override_hex(custom_colors, "border", border_h)
+        focus_h = override_hex(custom_colors, "border_focus", focus_h)
+    }
+
+    let brand_fg_h: u32 = if light {
+        0xFFFFFF
+    } else if id == "catppuccin"
+        || id == "gruvbox"
+        || id == "dracula"
+        || id == "tokyo-night"
+        || id == "rose-pine"
+        || id == "everforest"
+        || id == "one-dark"
+        || id == "ayu"
+        || id == "vesper"
+    {
+        sunken_h
+    } else {
+        title_h
+    }
+
+    let base = c_color(depth, base_h, if light { 255u8 } else { 234u8 }, if light { 15u8 } else { 0u8 })
+    let sunken = c_color(depth, sunken_h, if light { 253u8 } else { 232u8 }, if light { 7u8 } else { 0u8 })
+    let raised = c_color(depth, raised_h, if light { 254u8 } else { 236u8 }, if light { 7u8 } else { 8u8 })
+    let overlay = c_color(depth, overlay_h, if light { 231u8 } else { 235u8 }, if light { 15u8 } else { 0u8 })
+    let selected = c_color(depth, selected_h, if light { 189u8 } else { 54u8 }, if light { 14u8 } else { 5u8 })
+
+    let brand_bg = c_color(depth, brand_h, 99u8, 13u8)
+    let brand_fg = c_color(depth, brand_fg_h, 231u8, 15u8)
+    let pink = c_color(depth, pink_h, if light { 162u8 } else { 212u8 }, 5u8)
+    let lavender = c_color(depth, lavender_h, if light { 62u8 } else { 147u8 }, 4u8)
+    let mint = c_color(depth, mint_h, if light { 28u8 } else { 84u8 }, 2u8)
+    let amber = c_color(depth, amber_h, if light { 136u8 } else { 215u8 }, 3u8)
+    let coral = c_color(depth, coral_h, if light { 160u8 } else { 204u8 }, 1u8)
+    let sky = c_color(depth, sky_h, if light { 31u8 } else { 111u8 }, 6u8)
+
+    let text_fg = c_color(depth, text_h, if light { 237u8 } else { 255u8 }, if light { 0u8 } else { 15u8 })
+    let title_fg = c_color(depth, title_h, if light { 234u8 } else { 231u8 }, if light { 0u8 } else { 15u8 })
+    let quiet_fg = c_color(depth, quiet_h, if light { 242u8 } else { 246u8 }, 8u8)
+    let faint_fg = c_color(depth, faint_h, if light { 247u8 } else { 240u8 }, 8u8)
+    let border = c_color(depth, border_h, if light { 250u8 } else { 238u8 }, 8u8)
+    let border_focus = c_color(depth, focus_h, 99u8, 13u8)
+
+    let theme = tui.Theme {
+        sunken,
+        base,
+        raised,
+        overlay,
+        selected,
+        text: tui.InkPen { foreground: text_fg, attributes: 0u16 },
+        title: tui.InkPen { foreground: title_fg, attributes: ui.tokens.ATTR_BOLD },
+        quiet: tui.InkPen { foreground: quiet_fg, attributes: 0u16 },
+        faint: tui.InkPen { foreground: faint_fg, attributes: 0u16 },
+        accent: tui.InkPen { foreground: lavender, attributes: ui.tokens.ATTR_BOLD },
+        link: tui.InkPen { foreground: sky, attributes: 0u16 },
+        ok: tui.InkPen { foreground: mint, attributes: 0u16 },
+        warn: tui.InkPen { foreground: amber, attributes: 0u16 },
+        danger: tui.InkPen { foreground: coral, attributes: ui.tokens.ATTR_BOLD },
+        border,
+        border_focus,
+        depth,
+        mode: if light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark },
+    }
+
+    CharmPalette {
+        theme,
+        brand_bg,
+        brand_fg,
+        pink,
+        lavender,
+        mint,
+        amber,
+        coral,
+        sky,
+        pill_bg: raised,
+        pill_active_bg: selected,
+        pill_active_fg: pink,
+        subtle_bg: sunken,
+    }
+}

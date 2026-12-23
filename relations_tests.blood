@@ -1,0 +1,364 @@
+namespace bloody_k8s
+
+priv fn gather_demo_pool(demo: DemoCluster) -> Vec<kube.DynamicObject> {
+    let pool: Vec<kube.DynamicObject> = []
+    let keys = demo.objects.keys_view()
+    for i in 0u64..keys.len() {
+        let plural = keys[i]
+        if plural == "events" {
+            continue
+        }
+        if demo.objects.get_cloned(plural) is .Some(objs) {
+            for j in 0u64..objs.len() {
+                pool.push(objs[j].clone())
+            }
+        }
+    }
+    pool
+}
+
+test "compute_relations expands Ingress -> Service -> Pod with inline health badges" {
+    let demo = DemoCluster.default()
+    let cat = default_catalog()
+    let pool = gather_demo_pool(demo)
+    let events = demo.list("events", .None)
+
+    let ing_ar = kube.ApiResource.new("networking.k8s.io", "v1", "Ingress", "ingresses", kube.Scope.Namespaced)
+    let ing_kind = resolve_resource(cat, "ingresses") ?? ResourceKind {
+        api_resource: ing_ar.clone(),
+        singular: "ingress",
+        short_names: ["ing"],
+        category: "network",
+    }
+    let ing = kube.DynamicObject.new("checkout-ingress", ing_ar)
+        .within("payments")
+        .with_field(
+            "spec",
+            "{\"rules\":[{\"host\":\"pay.acme.io\",\"http\":{\"paths\":[{\"path\":\"/\",\"backend\":{\"service\":{\"name\":\"checkout-svc\",\"port\":{\"number\":8080}}}}]}}]}",
+        )
+
+    let rels = compute_relations(cat, ing_kind, ing, pool, events)
+
+    let svc_idx: Option<u64> = .None
+    for i in 0u64..rels.items.len() {
+        let it = rels.items[i]
+        if it.kind == "Service" && it.name == "checkout-svc" && it.depth == 1 {
+            svc_idx = .Some(i)
+            break
+        }
+    }
+    assert svc_idx.is_some()
+    if svc_idx is .Some(si) {
+        let svc_item = rels.items[si]
+        assert svc_item.health_badge == "● OK"
+        assert svc_item.tone == CellTone.Ok
+
+        // Immediately following depth-2 child should be the failing checkout-worker pod
+        assert si + 1 < rels.items.len()
+        let pod_item = rels.items[si + 1]
+        assert pod_item.depth == 2
+        assert pod_item.group == svc_item.group
+        assert pod_item.relation == "↳ pod"
+        assert pod_item.kind == "Pod"
+        assert pod_item.name == "checkout-worker-6d4c9f-m8q2l"
+        assert pod_item.health_badge == "✖ FAIL"
+        assert pod_item.tone == CellTone.Danger
+    }
+}
+
+test "compute_relations expands Service -> Pod -> Node and Deployment -> ReplicaSet/Pod -> Node" {
+    let demo = DemoCluster.default()
+    let cat = default_catalog()
+    let pool = gather_demo_pool(demo)
+    let events = demo.list("events", .None)
+
+    // 1. Service/payments/checkout-svc -> Pod -> Node (worker-east-2 with ▲ WARN)
+    let svc_kind = resolve_resource(cat, "services") ?? cat[0].clone()
+    let svcs = demo.list("services", .Some("payments"))
+    assert !svcs.is_empty()
+    let svc_rels = compute_relations(cat, svc_kind, svcs[0], pool, events)
+
+    let pod_idx: Option<u64> = .None
+    for i in 0u64..svc_rels.items.len() {
+        let it = svc_rels.items[i]
+        if it.kind == "Pod" && it.name == "checkout-worker-6d4c9f-m8q2l" && it.depth == 1 {
+            pod_idx = .Some(i)
+            break
+        }
+    }
+    assert pod_idx is .Some(_)
+    if pod_idx is .Some(pi) {
+        assert svc_rels.items[pi].health_badge == "✖ FAIL"
+        assert pi + 1 < svc_rels.items.len()
+        let node_item = svc_rels.items[pi + 1]
+        assert node_item.depth == 2
+        assert node_item.group == svc_rels.items[pi].group
+        assert node_item.relation == "↳ node"
+        assert node_item.kind == "Node"
+        assert node_item.name == "worker-east-2"
+        assert node_item.health_badge == "▲ WARN"
+        assert node_item.tone == CellTone.Warn
+    }
+
+    // 2. Deployment/default/api-gateway -> Pod/ReplicaSet -> Node (worker-east-1 with ● OK)
+    let dep_kind = resolve_resource(cat, "deployments") ?? cat[0].clone()
+    let deps = demo.list("deployments", .Some("default"))
+    assert !deps.is_empty()
+    let dep_rels = compute_relations(cat, dep_kind, deps[0], pool, events)
+
+    let saw_pod_node = false
+    let saw_rs_node = false
+    for i in 0u64..dep_rels.items.len() {
+        let it = dep_rels.items[i]
+        if it.depth == 1 && it.kind == "Pod" && it.name == "api-gateway-7f9b8c-x2k9p" && i + 1 < dep_rels.items.len() {
+            let child = dep_rels.items[i + 1]
+            if child.depth == 2 && child.kind == "Node" && child.name == "worker-east-1" && child.relation == "↳ node" && child.health_badge == "● OK" {
+                saw_pod_node = true
+            }
+        }
+        if it.depth == 1 && it.kind == "ReplicaSet" && it.name == "api-gateway-7f9b8c" && i + 1 < dep_rels.items.len() {
+            let child = dep_rels.items[i + 1]
+            if child.depth == 2 && child.kind == "Node" && child.name == "worker-east-1" && child.relation == "↳ node" && child.health_badge == "● OK" {
+                saw_rs_node = true
+            }
+        }
+    }
+    assert saw_pod_node
+    assert saw_rs_node
+}
+
+test "compute_relations expands GitOps 2-hop chains (GitRepository -> Kustomization -> Deployment and Kustomization -> Deployment -> Pod)" {
+    let demo = DemoCluster.default()
+    let cat = default_catalog()
+    let pool = gather_demo_pool(demo)
+    let events = demo.list("events", .None)
+
+    // 1. GitRepository/flux-system/platform-infra -> Kustomization/cluster-apps -> Deployment/api-gateway
+    let gr_kind = resolve_resource(cat, "gitrepositories") ?? cat[0].clone()
+    let grs = demo.list("gitrepositories", .Some("flux-system"))
+    let gr_rels = compute_relations(cat, gr_kind, grs[0], pool, events)
+
+    let saw_gitops_dep = false
+    for i in 0u64..gr_rels.items.len() {
+        let it = gr_rels.items[i]
+        if it.depth == 1 && it.kind == "Kustomization" && it.name == "cluster-apps" && i + 1 < gr_rels.items.len() {
+            let child = gr_rels.items[i + 1]
+            if child.depth == 2
+                && child.relation == "↳ workload"
+                && child.kind == "Deployment"
+                && child.name == "api-gateway"
+                && child.health_badge == "● OK"
+            {
+                saw_gitops_dep = true
+            }
+        }
+    }
+    assert saw_gitops_dep
+
+    // 2. Kustomization/flux-system/cluster-apps -> Deployment/api-gateway -> Pod/api-gateway-7f9b8c-x2k9p
+    let ks_kind = resolve_resource(cat, "kustomizations") ?? cat[0].clone()
+    let kss = demo.list("kustomizations", .Some("flux-system"))
+    let ks_rels = compute_relations(cat, ks_kind, kss[0], pool, events)
+
+    let saw_ks_pod = false
+    for i in 0u64..ks_rels.items.len() {
+        let it = ks_rels.items[i]
+        if it.depth == 1 && it.kind == "Deployment" && it.name == "api-gateway" && i + 1 < ks_rels.items.len() {
+            let child = ks_rels.items[i + 1]
+            if child.depth == 2
+                && child.relation == "↳ pod"
+                && child.kind == "Pod"
+                && child.name == "api-gateway-7f9b8c-x2k9p"
+                && child.health_badge == "● OK"
+            {
+                saw_ks_pod = true
+            }
+        }
+    }
+    assert saw_ks_pod
+}
+
+test "compute_relations caps depth-2 children at 4 per parent and leaves unresolved targets unbadged" {
+    let cat = default_catalog()
+    let svc_ar = kube.ApiResource.new("", "v1", "Service", "services", kube.Scope.Namespaced)
+    let pod_ar = kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced)
+    let ing_ar = kube.ApiResource.new("networking.k8s.io", "v1", "Ingress", "ingresses", kube.Scope.Namespaced)
+    let ing_kind = resolve_resource(cat, "ingresses") ?? ResourceKind {
+        api_resource: ing_ar.clone(),
+        singular: "ingress",
+        short_names: ["ing"],
+        category: "network",
+    }
+
+    let svc = kube.DynamicObject.new("web-svc", svc_ar)
+        .within("default")
+        .with_field("spec", "{\"selector\":{\"app\":\"web\"}}")
+    let pool: Vec<kube.DynamicObject> = [svc]
+    for i in 0u64..6u64 {
+        let p = kube.DynamicObject.new("web-pod-$i", pod_ar)
+            .within("default")
+            .with_field("status", "{\"phase\":\"Running\"}")
+        p.metadata.labels.insert("app", "web")
+        pool.push(p)
+    }
+
+    let ing = kube.DynamicObject.new("web-ing", ing_ar)
+        .within("default")
+        .with_field(
+            "spec",
+            "{\"rules\":[{\"host\":\"web.local\",\"http\":{\"paths\":[{\"backend\":{\"service\":{\"name\":\"web-svc\"}}}]}}],\"tls\":[{\"secretName\":\"missing-tls-secret\"}]}",
+        )
+
+    let rels = compute_relations(cat, ing_kind, ing, pool, [])
+    let hop2_pods: u64 = 0
+    let saw_unresolved_secret = false
+    for i in 0u64..rels.items.len() {
+        let it = rels.items[i]
+        if it.depth == 2 && it.kind == "Pod" {
+            hop2_pods += 1
+        }
+        if it.kind == "Secret" && it.name == "missing-tls-secret" {
+            assert it.health_badge == ""
+            saw_unresolved_secret = true
+        }
+    }
+    assert hop2_pods == 4
+    assert saw_unresolved_secret
+}
+
+test "Relations view renders 2-hop tree prefixes, inline health badges, and jumps from depth-2 item with Backspace return" {
+    let app = tui.TestApp.new<Msg>(120u16, 36u16)
+    let st = AppState.new(true, false, .Some("payments"), .Some("services"), "", 0)
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+
+    // Open Relations ('R') on payments/checkout-svc
+    let _ = send_key(mut app, mut st, 'R')
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert st.view_mode == ViewMode.Relations
+
+    // Verify tree connector, inline health badges, and 2-hop Node appear in rendered TUI
+    assert app.contains("└─")
+    assert app.contains("✖ FAIL")
+    assert app.contains("▲ WARN")
+    assert app.contains("worker-east-2")
+
+    // Locate the depth-2 Node item and jump to it with Enter
+    let hop2_idx: Option<u64> = .None
+    if st.relations is .Some(rels) {
+        for i in 0u64..rels.items.len() {
+            let it = rels.items[i]
+            if it.depth == 2 && it.kind == "Node" && it.name == "worker-east-2" {
+                hop2_idx = .Some(i)
+                break
+            }
+        }
+    }
+    assert hop2_idx is .Some(_)
+    if hop2_idx is .Some(target_i) {
+        for _ in 0u64..target_i {
+            let _ = send_key(mut app, mut st, 'j')
+        }
+        assert st.relations_cursor == target_i
+        let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+        assert st.view_mode == ViewMode.Table
+        assert st.active_kind.api_resource.kind == "Node"
+        assert st.selected_row() is .Some(r) && r.name == "worker-east-2"
+        assert st.nav_history.can_go_back()
+
+        // Press Backspace to return cleanly to services
+        let _ = send_key(mut app, mut st, terminal.KEY_BACKSPACE)
+        assert st.active_kind.api_resource.kind == "Service"
+    }
+}
+
+test "compute_relations enforces namespace scoping, supports HelmRelease chart sourceRef, projected volumes, and avoids substring false matches" {
+    let cat = default_catalog()
+    let hr_ar = kube.ApiResource.new("helm.toolkit.fluxcd.io", "v2", "HelmRelease", "helmreleases", kube.Scope.Namespaced)
+    let hrepo_ar = kube.ApiResource.new("source.toolkit.fluxcd.io", "v1", "HelmRepository", "helmrepositories", kube.Scope.Namespaced)
+    let cm_ar = kube.ApiResource.new("", "v1", "ConfigMap", "configmaps", kube.Scope.Namespaced)
+    let sec_ar = kube.ApiResource.new("", "v1", "Secret", "secrets", kube.Scope.Namespaced)
+    let cj_ar = kube.ApiResource.new("batch", "v1", "CronJob", "cronjobs", kube.Scope.Namespaced)
+    let pod_ar = kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced)
+
+    let hr_kind = resolve_resource(cat, "helmreleases") ?? ResourceKind {
+        api_resource: hr_ar.clone(),
+        singular: "helmrelease",
+        short_names: ["hr"],
+        category: "gitops",
+    }
+    let hrepo_kind = resolve_resource(cat, "helmrepositories") ?? ResourceKind {
+        api_resource: hrepo_ar.clone(),
+        singular: "helmrepository",
+        short_names: [],
+        category: "gitops",
+    }
+    let cm_kind = resolve_resource(cat, "configmaps") ?? cat[0].clone()
+    let sec_kind = resolve_resource(cat, "secrets") ?? cat[0].clone()
+
+    let hrepo = kube.DynamicObject.new("bitnami", hrepo_ar.clone()).within("flux-system")
+    let hr = kube.DynamicObject.new("redis", hr_ar)
+        .within("apps")
+        .with_field("spec", "{\"chart\":{\"spec\":{\"chart\":\"redis\",\"sourceRef\":{\"kind\":\"HelmRepository\",\"name\":\"bitnami\",\"namespace\":\"flux-system\"}}}}")
+
+    // Forward HelmRelease -> HelmRepository via spec.chart.spec.sourceRef
+    let hr_rels = compute_relations(cat, hr_kind, hr.clone(), [hrepo.clone()], [])
+    let saw_chart_src = false
+    for i in 0u64..hr_rels.items.len() {
+        let it = hr_rels.items[i]
+        if it.kind == "HelmRepository" && it.name == "bitnami" && it.r#namespace == "flux-system" {
+            saw_chart_src = true
+        }
+    }
+    assert saw_chart_src
+
+    // Reverse HelmRepository -> HelmRelease via spec.chart.spec.sourceRef
+    let hrepo_rels = compute_relations(cat, hrepo_kind.clone(), hrepo, [hr.clone()], [])
+    let saw_consumer = false
+    for i in 0u64..hrepo_rels.items.len() {
+        let it = hrepo_rels.items[i]
+        if it.kind == "HelmRelease" && it.name == "redis" && it.r#namespace == "apps" {
+            saw_consumer = true
+        }
+    }
+    assert saw_consumer
+
+    // Cross-namespace HelmRepository with same name must NOT match
+    let wrong_ns_repo = kube.DynamicObject.new("bitnami", hrepo_ar).within("other-ns")
+    let wrong_rels = compute_relations(cat, hrepo_kind, wrong_ns_repo, [hr], [])
+    for i in 0u64..wrong_rels.items.len() {
+        assert wrong_rels.items[i].kind != "HelmRelease"
+    }
+
+    // Structured PodSpec matching: CronJob with projected volume + Pod with ephemeralContainer
+    // And a Pod whose container name happens to equal the ConfigMap name must NOT falsely match!
+    let cm = kube.DynamicObject.new("shared-cfg", cm_ar).within("default")
+    let sec = kube.DynamicObject.new("proj-secret", sec_ar).within("default")
+    let cj = kube.DynamicObject.new("nightly", cj_ar)
+        .within("default")
+        .with_field("spec", "{\"jobTemplate\":{\"spec\":{\"template\":{\"spec\":{\"volumes\":[{\"name\":\"p\",\"projected\":{\"sources\":[{\"configMap\":{\"name\":\"shared-cfg\"}},{\"secret\":{\"name\":\"proj-secret\"}}]}}]}}}}}")
+    let false_pod = kube.DynamicObject.new("false-match-pod", pod_ar.clone())
+        .within("default")
+        .with_field("spec", "{\"containers\":[{\"name\":\"shared-cfg\",\"image\":\"busybox\"}]}")
+    let eph_pod = kube.DynamicObject.new("eph-pod", pod_ar)
+        .within("default")
+        .with_field("spec", "{\"ephemeralContainers\":[{\"name\":\"dbg\",\"envFrom\":[{\"secretRef\":{\"name\":\"proj-secret\"}}]}]}")
+
+    let cm_rels = compute_relations(cat, cm_kind, cm, [cj.clone(), false_pod, eph_pod.clone()], [])
+    let saw_cj = false
+    for i in 0u64..cm_rels.items.len() {
+        assert cm_rels.items[i].name != "false-match-pod"
+        if cm_rels.items[i].kind == "CronJob" && cm_rels.items[i].name == "nightly" {
+            saw_cj = true
+        }
+    }
+    assert saw_cj
+
+    let sec_rels = compute_relations(cat, sec_kind, sec, [cj, eph_pod], [])
+    let saw_eph = false
+    for i in 0u64..sec_rels.items.len() {
+        if sec_rels.items[i].kind == "Pod" && sec_rels.items[i].name == "eph-pod" {
+            saw_eph = true
+        }
+    }
+    assert saw_eph
+}

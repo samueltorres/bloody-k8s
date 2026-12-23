@@ -1,0 +1,333 @@
+namespace bloody_k8s
+
+/// Returns whether a Kubernetes resource supports `kubectl rollout restart`
+/// (`apps/v1` `Deployment`, `StatefulSet`, or `DaemonSet`).
+pub fn kind_supports_rollout_restart(k: ResourceKind) -> bool {
+    k.api_resource.group == "apps"
+        && (k.api_resource.kind == "Deployment"
+            || k.api_resource.kind == "StatefulSet"
+            || k.api_resource.kind == "DaemonSet")
+}
+
+/// Builds the strategic/merge JSON patch payload that triggers a rolling restart by updating
+/// `spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"]`.
+pub fn build_rollout_restart_patch(restarted_at: str) -> str {
+    let encoded_ts = std.json.encode(restarted_at)
+    "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"kubectl.kubernetes.io/restartedAt\":$encoded_ts}}}}}"
+}
+
+/// One historical or active ReplicaSet revision belonging to a Deployment rollout.
+@derive(std.Eq, std.Show)
+pub struct RolloutRevision {
+    pub revision: i64,
+    pub rs_name: str,
+    pub r#namespace: str,
+    pub images: Vec<str>,
+    pub desired: i64,
+    pub ready: i64,
+    pub age: str,
+    pub is_current: bool,
+    pub change_cause: str,
+}
+
+/// Aggregated rollout status and ordered revision history for a Deployment.
+@derive(std.Eq, std.Show)
+pub struct RolloutHistory {
+    pub target_kind: str,
+    pub target_namespace: str,
+    pub target_name: str,
+    pub desired_replicas: i64,
+    pub updated_replicas: i64,
+    pub ready_replicas: i64,
+    pub available_replicas: i64,
+    pub strategy: str,
+    pub paused: bool,
+    pub status_text: str,
+    pub status_tone: CellTone,
+    pub revisions: Vec<RolloutRevision>,
+}
+
+priv fn parse_revision_i64(raw: str) -> Option<i64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let res: Option<i64> = try std.num.parse_i64(trimmed)
+    res
+}
+
+priv fn rs_owned_by_deployment(
+    rs: kube.DynamicObject,
+    deploy_ns: str,
+    deploy_name: str,
+    deploy_uid: str,
+) -> bool {
+    let rs_ns = rs.metadata.r#namespace.clone() ?? ""
+    if rs_ns != deploy_ns {
+        return false
+    }
+    for i in 0u64..rs.metadata.owner_references.len() {
+        let oref = rs.metadata.owner_references[i]
+        if oref.kind == "Deployment" && oref.name == deploy_name {
+            if !deploy_uid.is_empty() && !oref.uid.is_empty() && oref.uid != deploy_uid {
+                continue
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_rs_images(spec_opt: Option<std.json.Value>) -> Vec<str> {
+    let images: Vec<str> = []
+    let .Some(sp) = spec_opt else { return images }
+    let .Some(tmpl) = sp.get_view("template") else { return images }
+    let .Some(pod_spec) = tmpl.get_view("spec") else { return images }
+    let fields: Vec<str> = ["containers", "initContainers"]
+    for fi in 0u64..fields.len() {
+        if pod_spec.get_view(fields[fi]) is .Some(containers) {
+            for i in 0u64..containers.len() {
+                if containers.at_view(i) is .Some(c) {
+                    if json_str(c.clone(), "image") is .Some(img) {
+                        if !img.is_empty() && !images.contains(img) {
+                            images.push(img)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    images
+}
+
+priv fn compute_rollout_status(
+    paused: bool,
+    desired: i64,
+    updated: i64,
+    ready: i64,
+    available: i64,
+    generation: Option<i64>,
+    status_opt: Option<std.json.Value>,
+) -> (str, CellTone) {
+    if paused {
+        return ("Paused", CellTone.Warn)
+    }
+
+    let status_replicas = if status_opt is .Some(st) {
+        json_i64(st, "replicas") ?? 0i64
+    } else {
+        0i64
+    }
+
+    if generation is .Some(gen) {
+        if status_opt is .Some(st) {
+            let obs_gen = json_i64(st, "observedGeneration") ?? 0i64
+            if obs_gen < gen {
+                return ("Progressing", CellTone.Accent)
+            }
+        }
+    }
+
+    let prog_false = false
+    let prog_true = false
+    let avail_false = false
+
+    if status_opt is .Some(st) {
+        if find_condition_status(st, "Progressing") is .Some((cond_st, _, _)) {
+            if cond_st == "False" {
+                prog_false = true
+            } else if cond_st == "True" {
+                prog_true = true
+            }
+        }
+        if find_condition_status(st, "Available") is .Some((cond_st, _, _)) {
+            if cond_st == "False" {
+                avail_false = true
+            }
+        }
+    }
+
+    if prog_false {
+        return ("Degraded", CellTone.Danger)
+    }
+    if desired == 0 {
+        if status_replicas > 0 || ready > 0 || available > 0 {
+            return ("Scaling down", CellTone.Accent)
+        }
+        return ("Complete", CellTone.Ok)
+    }
+    if updated >= desired && ready >= desired && available >= desired && !avail_false {
+        return ("Complete", CellTone.Ok)
+    }
+    if avail_false && (!prog_true || (ready == 0 && available == 0)) {
+        return ("Degraded", CellTone.Danger)
+    }
+    ("Progressing", CellTone.Accent)
+}
+
+/// Computes the rollout summary and descending revision history for `deploy` given a slice of
+/// `ReplicaSet` objects from the cluster.
+pub fn compute_rollout_history(
+    deploy: kube.DynamicObject,
+    replicasets: Vec<kube.DynamicObject>,
+    now_secs: i64,
+) -> RolloutHistory {
+    let target_kind = if deploy.types is .Some(tm) {
+        if !tm.kind.is_empty() { tm.kind.clone() } else { "Deployment" }
+    } else {
+        "Deployment"
+    }
+    let target_namespace = deploy.metadata.r#namespace.clone() ?? ""
+    let target_name = deploy.metadata.name.clone() ?? ""
+    let target_uid = deploy.metadata.uid.clone() ?? ""
+
+    let spec_opt = parse_obj_field(deploy, "spec")
+    let status_opt = parse_obj_field(deploy, "status")
+
+    let desired_replicas = if spec_opt is .Some(sp) {
+        if json_i64(sp, "replicas") is .Some(r) {
+            r
+        } else if status_opt is .Some(st) {
+            json_i64(st, "replicas") ?? 1i64
+        } else {
+            1i64
+        }
+    } else if status_opt is .Some(st) {
+        json_i64(st, "replicas") ?? 1i64
+    } else {
+        1i64
+    }
+
+    let updated_replicas = if status_opt is .Some(st) {
+        json_i64(st, "updatedReplicas") ?? 0i64
+    } else {
+        0i64
+    }
+    let ready_replicas = if status_opt is .Some(st) {
+        json_i64(st, "readyReplicas") ?? 0i64
+    } else {
+        0i64
+    }
+    let available_replicas = if status_opt is .Some(st) {
+        json_i64(st, "availableReplicas") ?? 0i64
+    } else {
+        0i64
+    }
+
+    let paused = if spec_opt is .Some(sp) {
+        json_bool(sp, "paused") ?? false
+    } else {
+        false
+    }
+
+    let strategy = if spec_opt is .Some(sp) {
+        if sp.get_view("strategy") is .Some(st_val) {
+            json_str(st_val.clone(), "type") ?? "RollingUpdate"
+        } else {
+            "RollingUpdate"
+        }
+    } else {
+        "RollingUpdate"
+    }
+
+    let deploy_rev_opt: Option<i64> = if deploy.metadata.annotations.get_view("deployment.kubernetes.io/revision") is .Some(raw) {
+        parse_revision_i64(raw)
+    } else {
+        .None
+    }
+
+    let revisions: Vec<RolloutRevision> = []
+    for i in 0u64..replicasets.len() {
+        let rs = replicasets[i]
+        if !rs_owned_by_deployment(rs, target_namespace, target_name, target_uid) {
+            continue
+        }
+
+        let rev_num = if rs.metadata.annotations.get_view("deployment.kubernetes.io/revision") is .Some(raw) {
+            parse_revision_i64(raw) ?? 0i64
+        } else {
+            0i64
+        }
+        let change_cause = rs.metadata.annotations.get_cloned("kubernetes.io/change-cause") ?? ""
+        let rs_name = rs.metadata.name.clone() ?? ""
+        let rs_ns = rs.metadata.r#namespace.clone() ?? ""
+
+        let rs_spec = parse_obj_field(rs, "spec")
+        let rs_status = parse_obj_field(rs, "status")
+        let rs_desired = if rs_spec is .Some(sp) {
+            json_i64(sp, "replicas") ?? 0i64
+        } else {
+            0i64
+        }
+        let rs_ready = if rs_status is .Some(st) {
+            json_i64(st, "readyReplicas") ?? 0i64
+        } else {
+            0i64
+        }
+        let images = extract_rs_images(rs_spec)
+        let age = format_age(rs.metadata.creation_timestamp, now_secs)
+
+        revisions.push(RolloutRevision {
+            revision: rev_num,
+            rs_name,
+            r#namespace: rs_ns,
+            images,
+            desired: rs_desired,
+            ready: rs_ready,
+            age,
+            is_current: false,
+            change_cause,
+        })
+    }
+
+    revisions.sort_by { a, b =>
+        if a.revision > b.revision {
+            Ordering.Less
+        } else if a.revision < b.revision {
+            Ordering.Greater
+        } else {
+            a.rs_name.cmp(b.rs_name)
+        }
+    }
+
+    if !revisions.is_empty() {
+        let marked = false
+        if deploy_rev_opt is .Some(target_rev) {
+            for i in 0u64..revisions.len() {
+                if revisions[i].revision == target_rev {
+                    revisions[i].is_current = true
+                    marked = true
+                    break
+                }
+            }
+        }
+        if !marked {
+            revisions[0].is_current = true
+        }
+    }
+
+    let (status_text, status_tone) = compute_rollout_status(
+        paused,
+        desired_replicas,
+        updated_replicas,
+        ready_replicas,
+        available_replicas,
+        deploy.metadata.generation,
+        status_opt,
+    )
+
+    RolloutHistory {
+        target_kind,
+        target_namespace,
+        target_name,
+        desired_replicas,
+        updated_replicas,
+        ready_replicas,
+        available_replicas,
+        strategy,
+        paused,
+        status_text,
+        status_tone,
+        revisions,
+    }
+}

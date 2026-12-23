@@ -1,0 +1,394 @@
+namespace bloody_k8s
+
+/// Pre-projected table payload parsed in a single pass from a Kubernetes server-side `Table`
+/// response (`Accept: application/json;as=Table;v=v1;g=meta.k8s.io&includeObject=Metadata`).
+/// Zero DOM allocation, zero metadata re-encoding, and 10-50x smaller wire payload.
+@derive(std.Eq, std.Show)
+pub struct FastTableResult {
+    pub col_titles: Vec<str>,
+    pub rows: Vec<ResourceRow>,
+    pub objects: Vec<kube.DynamicObject>,
+}
+
+priv struct ColDef {
+    name: str,
+    priority: i64,
+}
+
+priv fn cell_to_str(cur: std.json.Cursor) -> str {
+    let k_res = try cur.kind()
+    let .Ok(k) = k_res else { return "" }
+    match k {
+        std.json.Kind.Str => cur.as_str() ?? "",
+        std.json.Kind.Number => {
+            let r_res = try cur.raw()
+            if r_res is .Ok(rb) {
+                std.text.from_utf8_slice(rb) ?? ""
+            } else {
+                ""
+            }
+        },
+        std.json.Kind.Bool => if (cur.as_bool() ?? false) { "True" } else { "False" },
+        std.json.Kind.Null => "",
+        _ => {
+            let r_res = try cur.raw()
+            if r_res is .Ok(rb) {
+                std.text.from_utf8_slice(rb) ?? ""
+            } else {
+                ""
+            }
+        },
+    }
+}
+
+pub fn push_ascii_lower_bytes(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 0x41u8 && b <= 0x5Au8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Extracts `(name, namespace, uid, creation_timestamp)` from `row.object.metadata` in one
+/// zero-alloc `key_eq` pass — breaking immediately once all 4 fields are read so `managedFields`
+/// (~80% of Kubernetes metadata JSON!) is NEVER scanned!
+priv fn parse_row_meta_fast(mut obj_cur: std.json.Cursor, need_ns: bool) -> Option<(str, str, str, str)> {
+    let name = ""
+    let ns = ""
+    let uid = ""
+    let created = ""
+
+    let failed = false
+    loop () {
+        let f_res = try obj_cur.next_field()
+        let .Ok(f_opt) = f_res else {
+            failed = true
+            break
+        }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("metadata") {
+            let mcur = f.value
+            let got_name = false
+            let got_ns = !need_ns
+            let got_uid = false
+            let got_created = false
+            loop () {
+                let mf_res = try mcur.next_field()
+                let .Ok(mf_opt) = mf_res else {
+                    failed = true
+                    break
+                }
+                let .Some(mf) = mf_opt else { break }
+                if mf.key_eq("name") {
+                    name = mf.value.as_str() ?? ""
+                    got_name = true
+                } else if mf.key_eq("namespace") {
+                    ns = mf.value.as_str() ?? ""
+                    got_ns = true
+                } else if mf.key_eq("uid") {
+                    uid = mf.value.as_str() ?? ""
+                    got_uid = true
+                } else if mf.key_eq("creationTimestamp") {
+                    created = mf.value.as_str() ?? ""
+                    got_created = true
+                }
+                if got_name && got_ns && got_uid && got_created {
+                    break
+                }
+            }
+            break
+        }
+    }
+    if failed {
+        return .None
+    }
+    .Some((name, ns, uid, created))
+}
+
+pub fn col_tone_for(title_lower: str, val: str) -> CellTone {
+    if title_lower == "status" || title_lower == "phase" || title_lower == "ready" || title_lower == "type" || title_lower == "reason" {
+        if title_lower == "ready" {
+            if val == "True" {
+                return CellTone.Ok
+            }
+            if val == "False" {
+                return CellTone.Danger
+            }
+            let parts = val.split("/")
+            if parts.len() == 2u64 {
+                let r_opt: Option<u64> = try std.num.parse_u64(parts[0].trim())
+                let d_opt: Option<u64> = try std.num.parse_u64(parts[1].trim())
+                if r_opt is .Some(ready) && d_opt is .Some(desired) {
+                    if ready == 0u64 && desired == 0u64 {
+                        return CellTone.Quiet
+                    }
+                    if ready == desired && desired > 0u64 {
+                        return CellTone.Ok
+                    }
+                    if ready == 0u64 && desired > 0u64 {
+                        return CellTone.Danger
+                    }
+                    return CellTone.Warn
+                }
+            }
+        }
+        return tone_for_status(val)
+    }
+    if title_lower == "restarts" && !val.is_empty() && !val.starts_with("0") {
+        return CellTone.Warn
+    }
+    if title_lower == "age" || title_lower == "ip" || title_lower == "node" || title_lower == "cluster-ip" {
+        return CellTone.Quiet
+    }
+    CellTone.Normal
+}
+
+/// Converts column title strings into `tui.kit.TableCol` specs with smart widths.
+pub fn table_cols_from_titles(titles: Vec<str>) -> Vec<tui.kit.TableCol> {
+    let cols: Vec<tui.kit.TableCol> = Vec.with_capacity(titles.len())
+    for i in 0u64..titles.len() {
+        let t = titles[i]
+        let tl = ascii_lower(t)
+        let (w, align): (tui.Sizing, tui.TextAlign) = if tl == "namespace" {
+            (tui.Sizing.fixed(15), tui.TextAlign.Start)
+        } else if tl == "name" {
+            (tui.Sizing.Fill, tui.TextAlign.Start)
+        } else if tl == "ready" {
+            (tui.Sizing.fixed(8), tui.TextAlign.Center)
+        } else if tl == "status" {
+            (tui.Sizing.fixed(18), tui.TextAlign.Start)
+        } else if tl == "restarts" {
+            (tui.Sizing.fixed(12), tui.TextAlign.End)
+        } else if tl == "age" {
+            (tui.Sizing.fixed(8), tui.TextAlign.Start)
+        } else if tl == "ip" || tl == "cluster-ip" || tl == "external-ip" {
+            (tui.Sizing.fixed(15), tui.TextAlign.Start)
+        } else if tl == "node" {
+            (tui.Sizing.fixed(16), tui.TextAlign.Start)
+        } else if tl == "type" {
+            (tui.Sizing.fixed(22), tui.TextAlign.Start)
+        } else if tl == "data" || tl == "up-to-date" || tl == "available" {
+            (tui.Sizing.fixed(10), tui.TextAlign.End)
+        } else if tl == "message" {
+            (tui.Sizing.Fill, tui.TextAlign.Start)
+        } else {
+            (tui.Sizing.fixed(14), tui.TextAlign.Start)
+        }
+        cols.push(tui.kit.TableCol {
+            title: t.clone(),
+            width: w,
+            align,
+        })
+    }
+    cols
+}
+
+/// Single-pass streaming `std.json.Cursor` parser for Kubernetes `Table` JSON responses.
+/// Parses `columnDefinitions` + `rows` directly into `ResourceRow`s and lightweight
+/// metadata-only `DynamicObject`s with ZERO intermediate DOM allocation.
+pub fn parse_table_fast_cursor(
+    json_bytes: [u8],
+    ar: kube.ApiResource,
+    include_namespace: bool,
+    default_ns: str = "",
+) -> Option<FastTableResult> {
+    let cur = std.json.Cursor.new(json_bytes)
+    let is_table = false
+    let defs: Vec<ColDef> = []
+    let keep_indices: Vec<u64> = []
+    let col_titles: Vec<str> = []
+    let col_titles_lower: Vec<str> = []
+    let rows: Vec<ResourceRow> = []
+    let objects: Vec<kube.DynamicObject> = []
+    let cols_ready = false
+
+    loop () {
+        let f_res = try cur.next_field()
+        let .Ok(f_opt) = f_res else { return .None }
+        let .Some(field) = f_opt else { break }
+
+        if field.key_eq("kind") {
+            if (field.value.as_str() ?? "") == "Table" {
+                is_table = true
+            }
+        } else if field.key_eq("columnDefinitions") {
+            let dcur = field.value
+            loop () {
+                let elem_res = try dcur.next_elem()
+                let .Ok(elem_opt) = elem_res else { return .None }
+                let .Some(elem) = elem_opt else { break }
+                let cname = ""
+                let prio = 0i64
+                loop () {
+                    let df_res = try elem.next_field()
+                    let .Ok(df_opt) = df_res else { return .None }
+                    let .Some(df) = df_opt else { break }
+                    if df.key_eq("name") {
+                        cname = df.value.as_str() ?? ""
+                    } else if df.key_eq("priority") {
+                        prio = df.value.as_i64() ?? 0i64
+                    }
+                }
+                defs.push(ColDef { name: cname, priority: prio })
+            }
+
+            if include_namespace {
+                col_titles.push("NAMESPACE")
+                col_titles_lower.push("namespace")
+            }
+            // Include all priority-0 columns + up to 2 high-value priority-1 columns (IP, Node)
+            for i in 0u64..defs.len() {
+                let dl = ascii_lower(defs[i].name)
+                let want = defs[i].priority == 0i64 || dl == "ip" || dl == "node"
+                if want && keep_indices.len() < 8u64 {
+                    keep_indices.push(i)
+                    let upper = ascii_upper(defs[i].name)
+                    col_titles.push(upper)
+                    col_titles_lower.push(dl)
+                }
+            }
+            cols_ready = true
+        } else if field.key_eq("rows") {
+            if !cols_ready {
+                return .None
+            }
+            let rcur = field.value
+            let row_idx = 0u64
+            loop () {
+                let re_res = try rcur.next_elem()
+                let .Ok(re_opt) = re_res else { return .None }
+                let .Some(re) = re_opt else { break }
+
+                let raw_cells: Vec<str> = Vec.with_capacity(defs.len())
+                let m_name = ""
+                let m_ns = ""
+                let m_uid = ""
+                let m_created = ""
+
+                loop () {
+                    let rf_res = try re.next_field()
+                    let .Ok(rf_opt) = rf_res else { return .None }
+                    let .Some(rf) = rf_opt else { break }
+                    if rf.key_eq("cells") {
+                        let ccur = rf.value
+                        loop () {
+                            let ce_res = try ccur.next_elem()
+                            let .Ok(ce_opt) = ce_res else { return .None }
+                            let .Some(ce) = ce_opt else { break }
+                            raw_cells.push(cell_to_str(ce))
+                        }
+                    } else if rf.key_eq("object") {
+                        let ocur = rf.value
+                        let .Some((n, ns, u, cr)) = parse_row_meta_fast(mut ocur, include_namespace) else {
+                            return .None
+                        }
+                        m_name = n
+                        m_ns = ns
+                        m_uid = u
+                        m_created = cr
+                    }
+                }
+
+                if m_name.is_empty() && !raw_cells.is_empty() {
+                    m_name = raw_cells[0].clone()
+                }
+                if m_ns.is_empty() && !default_ns.is_empty() {
+                    m_ns = default_ns.clone()
+                }
+                let eff_uid = if m_uid.is_empty() { "$m_ns/$m_name" } else { m_uid }
+
+                let cells: Vec<str> = Vec.with_capacity(col_titles.len())
+                let tones: Vec<CellTone> = Vec.with_capacity(col_titles.len())
+                let search_blob = std.bytes.Bytes.with_capacity(64)
+
+                if include_namespace {
+                    cells.push(m_ns.clone())
+                    tones.push(CellTone.Quiet)
+                    push_ascii_lower_bytes(mut search_blob, m_ns)
+                    search_blob.push_byte(0x20)
+                }
+
+                // First scan status cell (if present) so Completed/Succeeded pods don't flag 0/1 READY as Danger
+                let row_completed = false
+                for ki in 0u64..keep_indices.len() {
+                    let title_idx = if include_namespace { ki + 1u64 } else { ki }
+                    let tl = col_titles_lower[title_idx]
+                    if tl == "status" || tl == "phase" {
+                        let src_idx = keep_indices[ki]
+                        if src_idx < raw_cells.len() {
+                            let sl = ascii_lower(raw_cells[src_idx])
+                            if sl == "completed" || sl == "succeeded" {
+                                row_completed = true
+                            }
+                        }
+                    }
+                }
+
+                for ki in 0u64..keep_indices.len() {
+                    let src_idx = keep_indices[ki]
+                    let val = if src_idx < raw_cells.len() { raw_cells[src_idx].clone() } else { "" }
+                    let title_idx = if include_namespace { ki + 1u64 } else { ki }
+                    let tl = col_titles_lower[title_idx]
+                    let tone = if row_completed && tl == "ready" && val.starts_with("0/") {
+                        CellTone.Quiet
+                    } else {
+                        col_tone_for(tl, val)
+                    }
+                    push_ascii_lower_bytes(mut search_blob, val)
+                    search_blob.push_byte(0x20)
+                    cells.push(move val)
+                    tones.push(tone)
+                }
+
+                let search_key = search_blob.to_str() ?? ""
+                rows.push(ResourceRow {
+                    uid: eff_uid.clone(),
+                    r#namespace: m_ns.clone(),
+                    name: m_name.clone(),
+                    cells,
+                    tones,
+                    search_key,
+                    obj_idx: row_idx,
+                })
+
+                let odata: Map<str, str> = Map.new()
+                odata.insert("_table_summary", "true")
+                objects.push(kube.DynamicObject {
+                    types: .Some(kube.TypeMeta {
+                        api_version: ar.api_version.clone(),
+                        kind: ar.kind.clone(),
+                    }),
+                    metadata: kube.ObjectMeta {
+                        name: .Some(m_name),
+                        r#namespace: if m_ns.is_empty() { .None } else { .Some(m_ns) },
+                        uid: .Some(eff_uid),
+                        creation_timestamp: if m_created.is_empty() { .None } else { .Some(m_created) },
+                    },
+                    data: odata,
+                })
+                row_idx += 1u64
+            }
+        }
+    }
+
+    if !is_table || col_titles.is_empty() {
+        return .None
+    }
+    .Some(FastTableResult { col_titles, rows, objects })
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 0x61 && b <= 0x7A {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}

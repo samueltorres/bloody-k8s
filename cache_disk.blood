@@ -1,0 +1,250 @@
+namespace bloody_k8s
+
+/// Lightweight JSON-serializable row stored in the local stale-while-revalidate startup cache.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiskRow {
+    pub uid: str = "",
+    pub ns: str = "",
+    pub name: str = "",
+    pub cells: Vec<str> = [],
+    pub tones: Vec<u8> = [],
+}
+
+/// Persisted snapshot for 0ms-perceived cold-start rendering under `~/.cache/bloody-k8s/<ctx>/`.
+/// Never stores Secret objects or secret data values.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiskSnapshot {
+    pub plural: str = "",
+    pub ns: Option<str> = .None,
+    pub server_version: str = "",
+    pub namespaces: Vec<str> = [],
+    pub col_titles: Vec<str> = [],
+    pub rows: Vec<DiskRow> = [],
+}
+
+priv fn tone_to_u8(t: CellTone) -> u8 {
+    match t {
+        CellTone.Normal => 0u8,
+        CellTone.Quiet => 1u8,
+        CellTone.Accent => 2u8,
+        CellTone.Ok => 3u8,
+        CellTone.Warn => 4u8,
+        CellTone.Danger => 5u8,
+    }
+}
+
+priv fn u8_to_tone(b: u8) -> CellTone {
+    match b {
+        1u8 => CellTone.Quiet,
+        2u8 => CellTone.Accent,
+        3u8 => CellTone.Ok,
+        4u8 => CellTone.Warn,
+        5u8 => CellTone.Danger,
+        _ => CellTone.Normal,
+    }
+}
+
+/// Returns true if `plural` refers to a sensitive resource (Secrets or Helm releases/storage)
+/// that must never be persisted to disk snapshots.
+priv fn is_sensitive_plural(plural: str) -> bool {
+    let low = ascii_lower(plural)
+    low.contains("secret") || low.contains("helm")
+}
+
+/// Sanitizes a kubeconfig context name into a safe single directory component.
+pub fn sanitize_context_dir(ctx: str) -> str {
+    if ctx.is_empty() || ctx == "." || ctx == ".." {
+        return "default"
+    }
+    let out = std.bytes.Bytes.with_capacity(ctx.len())
+    for i in 0u64..ctx.len() {
+        let b = ctx.byte(i)
+        let ok = (b >= 0x30u8 && b <= 0x39u8)
+            || (b >= 0x41u8 && b <= 0x5Au8)
+            || (b >= 0x61u8 && b <= 0x7Au8)
+            || b == 0x2Du8
+            || b == 0x5Fu8
+            || b == 0x2Eu8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0x5Fu8)
+        }
+    }
+    let s = out.to_str() ?? ""
+    while s.contains("..") {
+        s = s.replace("..", "_")
+    }
+    let start = 0u64
+    while start < s.len() && s.byte(start) == 0x2Eu8 {
+        start += 1u64
+    }
+    if start > 0u64 {
+        s = s[start..s.len()].clone()
+    }
+    if s.len() > 120u64 {
+        s = s[0u64..120u64].clone()
+    }
+    if s.is_empty() || s == "." || s == ".." { "default" } else { s }
+}
+
+/// Returns `~/.cache/bloody-k8s/<sanitized-ctx>/snapshot.json` when `$HOME` is set.
+pub fn snapshot_path_for_context(ctx: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.is_empty() { return .None }
+    let safe = sanitize_context_dir(ctx)
+    .Some("$home/.cache/bloody-k8s/$safe/snapshot.json")
+}
+
+/// Builds an in-memory `DiskSnapshot` from the current `AppState` (works in both demo and live mode;
+/// returns `.None` for Secrets or empty tables).
+pub fn capture_memory_snapshot(s: AppState) -> Option<DiskSnapshot> {
+    if s.all_rows.is_empty() {
+        return .None
+    }
+    // Never capture Secrets or Helm resources into snapshots
+    if is_sensitive_plural(s.active_kind.api_resource.plural) {
+        return .None
+    }
+    let col_titles: Vec<str> = if s.custom_col_titles is .Some(ts) {
+        ts.clone()
+    } else {
+        let cols = columns_for_kind(s.active_kind, s.active_namespace.is_none())
+        let out: Vec<str> = Vec.with_capacity(cols.len())
+        for i in 0u64..cols.len() {
+            out.push(cols[i].title.clone())
+        }
+        out
+    }
+    let rows: Vec<DiskRow> = Vec.with_capacity(s.all_rows.len())
+    for i in 0u64..s.all_rows.len() {
+        let r = s.all_rows[i]
+        let t_u8: Vec<u8> = Vec.with_capacity(r.tones.len())
+        for j in 0u64..r.tones.len() {
+            t_u8.push(tone_to_u8(r.tones[j]))
+        }
+        rows.push(DiskRow {
+            uid: r.uid.clone(),
+            ns: r.r#namespace.clone(),
+            name: r.name.clone(),
+            cells: r.cells.clone(),
+            tones: t_u8,
+        })
+    }
+    .Some(DiskSnapshot {
+        plural: s.active_kind.api_resource.plural.clone(),
+        ns: s.active_namespace.clone(),
+        server_version: s.server_version.clone(),
+        namespaces: s.namespaces.clone(),
+        col_titles,
+        rows,
+    })
+}
+
+/// Builds a `DiskSnapshot` from the current `AppState` for disk persistence
+/// (returns `.None` in demo mode, for Secrets, or for empty tables).
+pub fn snapshot_from_state(s: AppState) -> Option<DiskSnapshot> {
+    if s.demo_mode {
+        return .None
+    }
+    capture_memory_snapshot(s)
+}
+
+/// Persists `snap` to `path` (creating parent directories as needed).
+pub fn save_snapshot_to_path(path: str, snap: DiskSnapshot) needs { std.sys.Fs } {
+    if is_sensitive_plural(snap.plural) {
+        return
+    }
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        if (try std.sys.Fs.make_dir_all(parent)) is .Err(_) {
+            return
+        }
+    }
+    let json_text = std.json.encode(snap)
+    if (try std.sys.write_text(path, json_text)) is .Err(_) {
+        return
+    }
+}
+
+/// Loads a `DiskSnapshot` from `path`, returning `.None` if absent or unreadable.
+pub fn load_snapshot_from_path(path: str) -> Option<DiskSnapshot> needs { std.sys.Fs } {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(txt) = txt_opt else { return .None }
+    let dec_res = try std.json.decode<DiskSnapshot>(txt)
+    match dec_res {
+        .Ok(snap) => .Some(snap),
+        .Err(_) => .None,
+    }
+}
+
+/// Hydrates `AppState` immediately from a matching `DiskSnapshot` before frame 1 paints
+/// (stale-while-revalidate: live HTTP/2 refresh runs silently in the background).
+pub fn hydrate_state_from_snapshot(mut s: AppState, snap: DiskSnapshot) -> bool {
+    if !snap.server_version.is_empty() {
+        s.server_version = snap.server_version.clone()
+    }
+    if !snap.namespaces.is_empty() {
+        s.namespaces = snap.namespaces.clone()
+    }
+    if snap.plural != s.active_kind.api_resource.plural || snap.ns != s.active_namespace {
+        return false
+    }
+    if snap.rows.is_empty() || snap.col_titles.is_empty() {
+        return false
+    }
+    for i in 0u64..snap.rows.len() {
+        let dr = snap.rows[i]
+        if dr.cells.len() != snap.col_titles.len() || dr.tones.len() != dr.cells.len() {
+            return false
+        }
+    }
+
+    let ar = s.active_kind.api_resource.clone()
+    let rows: Vec<ResourceRow> = Vec.with_capacity(snap.rows.len())
+    let objects: Vec<kube.DynamicObject> = Vec.with_capacity(snap.rows.len())
+
+    for i in 0u64..snap.rows.len() {
+        let dr = snap.rows[i]
+        let tones: Vec<CellTone> = Vec.with_capacity(dr.tones.len())
+        for j in 0u64..dr.tones.len() {
+            tones.push(u8_to_tone(dr.tones[j]))
+        }
+        let sb = std.bytes.Bytes.with_capacity(64)
+        for j in 0u64..dr.cells.len() {
+            push_ascii_lower_bytes(mut sb, dr.cells[j])
+            sb.push_byte(0x20)
+        }
+        let search_key = sb.to_str() ?? ""
+        rows.push(ResourceRow {
+            uid: dr.uid.clone(),
+            r#namespace: dr.ns.clone(),
+            name: dr.name.clone(),
+            cells: dr.cells.clone(),
+            tones,
+            search_key,
+            obj_idx: i,
+        })
+        let odata: Map<str, str> = Map.new()
+        odata.insert("_table_summary", "true")
+        objects.push(kube.DynamicObject {
+            types: .Some(kube.TypeMeta {
+                api_version: ar.api_version.clone(),
+                kind: ar.kind.clone(),
+            }),
+            metadata: kube.ObjectMeta {
+                name: .Some(dr.name.clone()),
+                r#namespace: if dr.ns.is_empty() { .None } else { .Some(dr.ns.clone()) },
+                uid: .Some(dr.uid.clone()),
+            },
+            data: odata,
+        })
+    }
+
+    s.custom_col_titles = .Some(snap.col_titles.clone())
+    s.objects = objects
+    s.all_rows = rows
+    s.loading = false
+    s.rebuild_rows()
+    true
+}

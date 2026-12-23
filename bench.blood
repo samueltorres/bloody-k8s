@@ -1,0 +1,288 @@
+namespace bloody_k8s
+
+priv fn write_bench_out(line: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(line)) is .Err(_) {
+        std.sys.Stdio.eprintln("bench: stdout write failed")
+    }
+}
+
+/// Runs a repeatable live-cluster + UI hot-path benchmark (`./bloody-k8s --bench`)
+/// breaking down kubeconfig, network, JSON decode, row projection, and frame paint latency.
+pub fn run_bench(opts: CliOptions) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Stdio,
+        CurlSys,
+    }
+{
+    let t_start = std.sys.Clock.now()
+    let loaded = load_live_client(opts)
+    let t_kc = std.sys.Clock.now()
+    let kc_us = (t_kc - t_start) / 1000u64
+
+    let (client, ctx_name, _ca, _kc) = match loaded {
+        .Ok(tuple) => tuple,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bench: failed to load kubeconfig: $msg")
+            return 1u8
+        },
+    }
+
+    let cfg = client.config().to_owned()
+    let t_pool0 = std.sys.Clock.now()
+    let pool_h = curl_pool_create(cfg.tls)
+    let t_pool1 = std.sys.Clock.now()
+    let pool_us = (t_pool1 - t_pool0) / 1000u64
+    let pool_state = std.sync.Shared.new_mutex(NativePoolState.new(pool_h))
+
+    write_bench_out("=== bloody-k8s --bench (ctx=$ctx_name) ===\n")
+    write_bench_out("kubeconfig_load: ${kc_us}us | pool_init: ${pool_us}us\n")
+
+    let cat = default_catalog()
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+
+    provide { FastCurlHttpClient(pool_state) } {
+        // 1. Cold first pods fetch (includes TLS handshake)
+        let pod_kind = resolve_resource(cat, "pods") ?? cat[0].clone()
+        bench_resource(client, pod_kind, now_secs, "pods (cold+warm)", 5)
+
+        // 2. Secrets (server-side Table path)
+        let sec_kind = resolve_resource(cat, "secrets") ?? cat[0].clone()
+        bench_resource(client, sec_kind, now_secs, "secrets", 5)
+
+        // 3. Deployments
+        let dep_kind = resolve_resource(cat, "deployments") ?? cat[0].clone()
+        bench_resource(client, dep_kind, now_secs, "deployments", 5)
+
+        // 4. Events + Nodes (cluster-scoped includeObject=None)
+        let ev_kind = resolve_resource(cat, "events") ?? cat[0].clone()
+        bench_resource(client, ev_kind, now_secs, "events", 5)
+
+        let no_kind = resolve_resource(cat, "nodes") ?? cat[0].clone()
+        bench_resource(client, no_kind, now_secs, "nodes (no-obj)", 5)
+
+        // 5. Discovery
+        let disc_times: Vec<u64> = []
+        let disc_count = 0u64
+        for _i in 0u64..3u64 {
+            let td0 = std.sys.Clock.now()
+            let dres = try fast_discover(client)
+            let td1 = std.sys.Clock.now()
+            disc_times.push((td1 - td0) / 1000u64)
+            if dres is .Ok(d) {
+                disc_count = d.resources().len()
+            }
+        }
+        disc_times.sort()
+        write_bench_out(
+            "discovery:       resources=$disc_count | min=${disc_times[0]}us p50=${disc_times[1]}us max=${disc_times[2]}us\n"
+        )
+
+        // 5b. HTTP/2 multiplexed 9-resource prewarm batch (all 9 in parallel over 1 TLS conn!)
+        let hot_names: Vec<str> = ["deployments", "services", "nodes", "secrets", "configmaps", "ingresses", "statefulsets", "daemonsets", "jobs"]
+        let hot_ars: Vec<kube.ApiResource> = []
+        for hi in 0u64..hot_names.len() {
+            if resolve_resource(cat, hot_names[hi]) is .Some(rk) {
+                hot_ars.push(rk.api_resource)
+            }
+        }
+        let pw_times: Vec<u64> = []
+        let pw_rows = 0u64
+        for _i in 0u64..3u64 {
+            let tw0 = std.sys.Clock.now()
+            let res = fetch_tables_multiplexed(client, hot_ars, .None)
+            let tw1 = std.sys.Clock.now()
+            pw_times.push((tw1 - tw0) / 1000u64)
+            let tot = 0u64
+            for ri in 0u64..res.len() {
+                let (_, _, tbl) = res[ri]
+                tot += tbl.rows.len()
+            }
+            pw_rows = tot
+        }
+        pw_times.sort()
+        write_bench_out(
+            "h2_prewarm_9res: total_rows=$pw_rows | min=${pw_times[0]}us p50=${pw_times[1]}us max=${pw_times[2]}us\n"
+        )
+    }
+
+    // 6. Local disk stale-while-revalidate snapshot save/load benchmark (0ms cold-start paint!)
+    bench_disk_cache(now_secs)
+
+    // 7. UI hot-path benchmark: 1,000 synthetic pods -> filter + sort + frame paint
+    bench_ui_hotpath(now_secs)
+
+    std.sync.Shared.release_mutex(move pool_state)
+    curl_pool_destroy(pool_h)
+    0u8
+}
+
+priv fn bench_resource(
+    client: kube.Client,
+    kind: ResourceKind,
+    now_secs: i64,
+    label: str,
+    iters: u64,
+) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let total_us: Vec<u64> = []
+    let net_us: Vec<u64> = []
+    let dec_us: Vec<u64> = []
+    let proj_us: Vec<u64> = []
+    let count = 0u64
+    let payload_bytes = 0u64
+    let first_us = 0u64
+
+    for it in 0u64..iters {
+        let t0 = std.sys.Clock.now()
+        let path = kind.api_resource.url_path(.None)
+        let query = if kind.is_namespaced() { "resourceVersion=0&includeObject=Metadata" } else { "resourceVersion=0&includeObject=None" }
+        let req0 = (try client.build_request(http.Method.Get, path, query, .None, .None))
+        let req = match req0 {
+            .Ok(r) => {
+                let h_res = try r.with_header("Accept", "application/json;as=Table;v=v1;g=meta.k8s.io,application/json;as=Table;v=v1beta1;g=meta.k8s.io")
+                match h_res {
+                    .Ok(r2) => r2,
+                    .Err(_) => continue,
+                }
+            },
+            .Err(_) => continue,
+        }
+        let open_res = try http.Client.open(req)
+        let .Ok(opened) = open_res else { continue }
+        let (st, _hdrs, body_h) = opened.into_parts()
+        let st_i = st.to_i32()
+        let raw = std.bytes.Bytes.new()
+        let h = body_h
+        if st_i < 200i32 || st_i >= 300i32 {
+            if (try http.Client.close_body(move h)) is .Err(_) {
+                std.sys.Stdio.eprintln("bench: close_body failed")
+            }
+            continue
+        }
+        loop () {
+            let ch_res = try http.Client.read_body(mut h, 262144u64)
+            let .Ok(chunk) = ch_res else { break }
+            if !chunk.data.is_empty() { raw.push_bytes(chunk.data.view_of()) }
+            if chunk.done { break }
+        }
+        if (try http.Client.close_body(move h)) is .Err(_) {
+            std.sys.Stdio.eprintln("bench: close_body failed")
+        }
+        let t1 = std.sys.Clock.now()
+        payload_bytes = raw.len()
+        let tbl_opt = parse_table_fast_cursor(raw.view_of(), kind.api_resource, kind.is_namespaced())
+        let t2 = std.sys.Clock.now()
+        let rows_count = if tbl_opt is .Some(t) { t.rows.len() } else { 0u64 }
+        let t3 = std.sys.Clock.now()
+
+        let n_u = (t1 - t0) / 1000u64
+        let d_u = (t2 - t1) / 1000u64
+        let p_u = (t3 - t2) / 1000u64
+        if it == 0 { first_us = n_u + d_u + p_u }
+        total_us.push(n_u + d_u + p_u)
+        net_us.push(n_u)
+        dec_us.push(d_u)
+        proj_us.push(p_u)
+        count = rows_count
+    }
+
+    if total_us.is_empty() {
+        write_bench_out("$label: no successful samples\n")
+        return
+    }
+    total_us.sort()
+    net_us.sort()
+    dec_us.sort()
+    proj_us.sort()
+    let mid = total_us.len() / 2u64
+    write_bench_out(
+        "$label: items=$count bytes=${payload_bytes} | first=${first_us}us | p50=${total_us[mid]}us (net=${net_us[mid]}us dec=${dec_us[mid]}us proj=${proj_us[mid]}us)\n"
+    )
+}
+
+priv fn bench_disk_cache(now_secs: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let demo = DemoCluster.default()
+    let base_pods = demo.list("pods", .None)
+    let st = AppState.new(false, false, .None, .Some("pods"), "bench-ctx", now_secs)
+    let pod_kind = st.active_kind.clone()
+    let rows: Vec<ResourceRow> = Vec.with_capacity(85)
+    for i in 0u64..85u64 {
+        let obj = base_pods[i % base_pods.len()].clone()
+        rows.push(project_object(pod_kind, obj, i, true, now_secs))
+    }
+    st.all_rows = rows
+    st.rebuild_rows()
+
+    let td_res = try std.r#test.TempDir.with_prefix("bloody-k8s-bench")
+    let .Ok(td) = td_res else { return }
+    let tmp_path = std.path.join(td.path(), "snap.json")
+    let snap_opt = snapshot_from_state(st)
+    if snap_opt is .Some(snap) {
+        let ts0 = std.sys.Clock.now()
+        save_snapshot_to_path(tmp_path, snap)
+        let ts1 = std.sys.Clock.now()
+        let tl0 = std.sys.Clock.now()
+        let loaded = load_snapshot_from_path(tmp_path)
+        let st2 = AppState.new(false, false, .None, .Some("pods"), "bench-ctx", now_secs)
+        let ok = if loaded is .Some(ls) { hydrate_state_from_snapshot(mut st2, ls) } else { false }
+        let tl1 = std.sys.Clock.now()
+        let save_us = (ts1 - ts0) / 1000u64
+        let load_us = (tl1 - tl0) / 1000u64
+        write_bench_out(
+            "disk_snap_85pod: ok=$ok rows=${st2.rows.len()} | save=${save_us}us | cold_hydrate=${load_us}us\n"
+        )
+    }
+    if (try std.r#test.TempDir.close(move td)) is .Err(_) {
+        std.sys.Stdio.eprintln("bench: failed to clean up temp dir")
+    }
+}
+
+priv fn bench_ui_hotpath(now_secs: i64) needs { std.sys.Clock, std.sys.Stdio } {
+    let demo = DemoCluster.default()
+    let base_pods = demo.list("pods", .None)
+    let big_pods: Vec<kube.DynamicObject> = Vec.with_capacity(1000)
+    for i in 0u64..1000u64 {
+        let src = base_pods[i % base_pods.len()].clone()
+        let nm = "${src.metadata.name ?? "pod"}-$i"
+        let meta = kube.ObjectMeta {
+            name: .Some(nm),
+            uid: .Some("uid-$i"),
+            ..src.metadata
+        }
+        big_pods.push(kube.DynamicObject { metadata: meta, ..src })
+    }
+
+    let st = AppState.new(true, false, .None, .Some("pods"), "", now_secs)
+    st.objects = big_pods
+
+    let tp0 = std.sys.Clock.now()
+    st.reproject_objects()
+    let tp1 = std.sys.Clock.now()
+    let proj_1k_us = (tp1 - tp0) / 1000u64
+
+    let tf0 = std.sys.Clock.now()
+    st.filter_query = "crash"
+    st.rebuild_rows()
+    let tf1 = std.sys.Clock.now()
+    let filter_1k_us = (tf1 - tf0) / 1000u64
+
+    st.filter_query = ""
+    st.rebuild_rows()
+
+    let app = tui.TestApp.new<Msg>(140u16, 40u16)
+    let _ = app.draw { mut v => draw_app(mut st, mut v) } // warm
+    let draw_times: Vec<u64> = []
+    for _i in 0u64..10u64 {
+        let td0 = std.sys.Clock.now()
+        let _ = app.draw { mut v => draw_app(mut st, mut v) }
+        let td1 = std.sys.Clock.now()
+        draw_times.push((td1 - td0) / 1000u64)
+    }
+    draw_times.sort()
+    write_bench_out(
+        "ui_1000_pods:    reproject=${proj_1k_us}us | filter=${filter_1k_us}us | frame_p50=${draw_times[5]}us frame_min=${draw_times[0]}us\n"
+    )
+}

@@ -1,0 +1,147 @@
+namespace bloody_k8s
+
+priv const AGGREGATED_DISCOVERY_ACCEPT: str =
+    "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList"
+
+priv fn view_field_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(fv) {
+        fv.as_str()
+    } else {
+        .None
+    }
+}
+
+/// Parses an `APIGroupDiscoveryList` JSON document (Kubernetes 1.27+ Aggregated Discovery)
+/// into `Vec<kube.DiscoveredGroup>`.
+pub fn parse_aggregated_discovery_json(json_text: str) -> Option<Vec<kube.DiscoveredGroup>> {
+    let parsed_res = try std.json.Value.parse(json_text)
+    let .Ok(root) = parsed_res else { return .None }
+    let kind_str = view_field_str(root, "kind") ?? ""
+    if kind_str != "APIGroupDiscoveryList" {
+        return .None
+    }
+    let .Some(items) = root.get_view("items") else { return .None }
+    let groups: Vec<kube.DiscoveredGroup> = []
+
+    for i in 0u64..items.len() {
+        let .Some(g) = items.at_view(i) else { continue }
+        let gname = if g.get_view("metadata") is .Some(m) {
+            view_field_str(m, "name") ?? ""
+        } else {
+            ""
+        }
+        let .Some(vers) = g.get_view("versions") else { continue }
+        if vers.len() == 0 { continue }
+
+        let version_names: Vec<str> = []
+        let pref_ver: str = ""
+        let resources: Vec<kube.DiscoveredResource> = []
+
+        for vi in 0u64..vers.len() {
+            let .Some(ver) = vers.at_view(vi) else { continue }
+            let vname = view_field_str(ver, "version") ?? ""
+            if vname.is_empty() { continue }
+            version_names.push(vname.clone())
+
+            // Use the first version (Kubernetes orders preferred version first)
+            if pref_ver.is_empty() {
+                pref_ver = vname.clone()
+                if ver.get_view("resources") is .Some(rlist) {
+                    for ri in 0u64..rlist.len() {
+                        let .Some(r) = rlist.at_view(ri) else { continue }
+                        let plural = view_field_str(r, "resource") ?? ""
+                        if plural.is_empty() { continue }
+                        let rkind = if r.get_view("responseKind") is .Some(rk) {
+                            view_field_str(rk, "kind") ?? ""
+                        } else {
+                            ""
+                        }
+                        if rkind.is_empty() { continue }
+                        let scope_str = view_field_str(r, "scope") ?? "Namespaced"
+                        let scope = if scope_str == "Cluster" { kube.Scope.Cluster } else { kube.Scope.Namespaced }
+                        let singular = view_field_str(r, "singularResource") ?? ""
+
+                        let verbs: Vec<str> = []
+                        if r.get_view("verbs") is .Some(vs) {
+                            for k in 0u64..vs.len() {
+                                if vs.at_view(k) is .Some(vv) {
+                                    if vv.as_str() is .Some(s) { verbs.push(s) }
+                                }
+                            }
+                        }
+
+                        let short_names: Vec<str> = []
+                        if r.get_view("shortNames") is .Some(sn) {
+                            for k in 0u64..sn.len() {
+                                if sn.at_view(k) is .Some(sv) {
+                                    if sv.as_str() is .Some(s) { short_names.push(s) }
+                                }
+                            }
+                        }
+
+                        let ar = kube.ApiResource.new(gname, vname, rkind, plural, scope)
+                        resources.push(kube.DiscoveredResource {
+                            api_resource: ar,
+                            singular_name: singular,
+                            short_names,
+                            verbs,
+                        })
+                    }
+                }
+            }
+        }
+
+        if !pref_ver.is_empty() {
+            groups.push(kube.DiscoveredGroup {
+                name: gname,
+                preferred_version: pref_ver,
+                versions: version_names,
+                resources,
+            })
+        }
+    }
+
+    .Some(groups)
+}
+
+priv fn build_agg_req(client: kube.Client, path: str) -> Option<http.ClientRequest> {
+    let req_res = try client.build_request(http.Method.Get, path, "", .None, .None)
+    let .Ok(req0) = req_res else { return .None }
+    let hdr_res = try req0.with_header("Accept", AGGREGATED_DISCOVERY_ACCEPT)
+    match hdr_res {
+        .Ok(r) => .Some(r),
+        .Err(_) => .None,
+    }
+}
+
+/// Runs HTTP/2-multiplexed 2-request Aggregated Discovery (`/api` + `/apis` in 1 RTT over a
+/// single warm HTTP/2 connection via `http.Client.execute_all`), automatically falling back
+/// to legacy `kube.Discovery.run(client)` on pre-1.27 Kubernetes clusters.
+pub fn fast_discover(client: kube.Client) -> kube.Discovery needs { http.Client } fails { kube.Error } {
+    if build_agg_req(client, "/api") is .Some(r_api) {
+        if build_agg_req(client, "/apis") is .Some(r_apis) {
+            let batch: Vec<http.ClientRequest> = [r_api, r_apis]
+            let resps = http.Client.execute_all(batch.view_of(), 2u64)
+            if resps.len() == 2u64 {
+                if resps[0] is .Ok(c_resp) && resps[1] is .Ok(n_resp) {
+                    if c_resp.status >= 200u16 && c_resp.status < 300u16
+                        && n_resp.status >= 200u16 && n_resp.status < 300u16
+                    {
+                        let c_txt = std.text.from_utf8_slice(c_resp.body.view_of()) ?? ""
+                        let n_txt = std.text.from_utf8_slice(n_resp.body.view_of()) ?? ""
+                        if parse_aggregated_discovery_json(c_txt) is .Some(core_groups) {
+                            if parse_aggregated_discovery_json(n_txt) is .Some(named_groups) {
+                                let all_groups = core_groups
+                                for i in 0u64..named_groups.len() {
+                                    all_groups.push(named_groups[i].clone())
+                                }
+                                return kube.Discovery { groups: all_groups }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    kube.Discovery.run(client)?
+}

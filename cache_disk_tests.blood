@@ -1,0 +1,172 @@
+namespace bloody_k8s
+
+priv fn make_sample_row(name: str, ns: str = "default") -> ResourceRow {
+    ResourceRow {
+        uid: "uid-$name",
+        r#namespace: ns.clone(),
+        name: name.clone(),
+        cells: [ns.clone(), name.clone(), "1/1", "Running"],
+        tones: [CellTone.Quiet, CellTone.Normal, CellTone.Ok, CellTone.Ok],
+        search_key: "default $name 1/1 running ",
+        obj_idx: 0u64,
+    }
+}
+
+priv fn make_sample_snapshot(plural: str = "pods") -> DiskSnapshot {
+    DiskSnapshot {
+        plural: plural.clone(),
+        ns: .None,
+        server_version: "v1.31.0",
+        namespaces: ["default", "kube-system"],
+        col_titles: ["NAMESPACE", "NAME", "READY", "STATUS"],
+        rows: [
+            DiskRow {
+                uid: "uid-api-1",
+                ns: "default",
+                name: "api-1",
+                cells: ["default", "api-1", "1/1", "Running"],
+                tones: [1u8, 0u8, 3u8, 3u8],
+            },
+        ],
+    }
+}
+
+test "sanitize_context_dir rejects traversal, strips leading dots, and caps length" {
+    assert sanitize_context_dir("") == "default"
+    assert sanitize_context_dir(".") == "default"
+    assert sanitize_context_dir("..") == "default"
+    let dots3 = sanitize_context_dir("...")
+    assert !dots3.contains("..") && dots3 != "." && dots3 != ".."
+    assert sanitize_context_dir("foo/bar") == "foo_bar"
+    assert sanitize_context_dir(".hidden") == "hidden"
+    assert sanitize_context_dir("a..b") == "a_b"
+
+    let trav = sanitize_context_dir("../etc/passwd")
+    assert !trav.contains("..")
+    assert !trav.contains("/")
+    assert !trav.starts_with(".")
+    assert trav != "." && trav != ".."
+
+    // Long context name (>120 bytes) is capped at 120 bytes
+    let long_b = std.bytes.Bytes.with_capacity(200)
+    for _i in 0u64..200u64 {
+        long_b.push_byte(0x61u8) // 'a'
+    }
+    let long_ctx = long_b.to_str() ?? ""
+    let capped = sanitize_context_dir(long_ctx)
+    assert capped.len() == 120u64
+}
+
+test "capture_memory_snapshot excludes secrets and helm resources case-insensitively" {
+    let st = AppState.new(false, false, .None, .Some("pods"), "test-ctx", 1_700_000_000i64)
+    st.all_rows = [make_sample_row("web-0")]
+    st.custom_col_titles = .Some(["NAMESPACE", "NAME", "READY", "STATUS"])
+
+    // Normal pods are captured
+    assert capture_memory_snapshot(st).is_some()
+
+    // Exact "secrets" excluded
+    st.active_kind.api_resource.plural = "secrets"
+    assert capture_memory_snapshot(st).is_none()
+
+    // Broadened secret plural (case-insensitive) excluded
+    st.active_kind.api_resource.plural = "ExternalSecrets"
+    assert capture_memory_snapshot(st).is_none()
+
+    // Helm plurals (case-insensitive) excluded
+    st.active_kind.api_resource.plural = "helmreleases"
+    assert capture_memory_snapshot(st).is_none()
+
+    st.active_kind.api_resource.plural = "HelmCharts"
+    assert capture_memory_snapshot(st).is_none()
+}
+
+test "save_snapshot_to_path defense-in-depth blocks secrets and helm writes" {
+    provide { std.sys.MemFs } {
+        let p_sec = "/cache/ctx/secrets.json"
+        save_snapshot_to_path(p_sec, make_sample_snapshot("secrets"))
+        assert !std.sys.Fs.exists(p_sec)?
+
+        let p_ext = "/cache/ctx/ext.json"
+        save_snapshot_to_path(p_ext, make_sample_snapshot("ExternalSecrets"))
+        assert !std.sys.Fs.exists(p_ext)?
+
+        let p_helm = "/cache/ctx/helm.json"
+        save_snapshot_to_path(p_helm, make_sample_snapshot("helmreleases"))
+        assert !std.sys.Fs.exists(p_helm)?
+
+        let p_helm2 = "/cache/ctx/helm2.json"
+        save_snapshot_to_path(p_helm2, make_sample_snapshot("HelmCharts"))
+        assert !std.sys.Fs.exists(p_helm2)?
+    }
+}
+
+test "save_snapshot_to_path and load_snapshot_from_path roundtrip and corrupt JSON recovery" {
+    provide { std.sys.MemFs } {
+        let path = "/cache/ctx/snapshot.json"
+        let snap = make_sample_snapshot("pods")
+        save_snapshot_to_path(path, snap)
+        assert std.sys.Fs.exists(path)?
+
+        let loaded = load_snapshot_from_path(path)
+        assert loaded == .Some(snap)
+
+        // Corrupt JSON recovers cleanly with .None
+        let bad_path = "/cache/ctx/corrupt.json"
+        std.sys.write_text(bad_path, "{\"plural\": \"pods\", \"rows\": [")?
+        assert load_snapshot_from_path(bad_path).is_none()
+
+        // Missing file returns .None
+        assert load_snapshot_from_path("/cache/ctx/missing.json").is_none()
+    }
+}
+
+test "hydrate_state_from_snapshot validates cell and tone lengths" {
+    let st_ok = AppState.new(false, false, .None, .Some("pods"), "test-ctx", 1_700_000_000i64)
+    let valid = make_sample_snapshot("pods")
+    assert hydrate_state_from_snapshot(mut st_ok, valid)
+    assert st_ok.all_rows.len() == 1u64
+    assert st_ok.rows.len() == 1u64
+
+    // Mismatched cells.len() vs col_titles.len()
+    let st_bad_cells = AppState.new(false, false, .None, .Some("pods"), "test-ctx", 1_700_000_000i64)
+    let bad_cells = DiskSnapshot {
+        plural: "pods",
+        ns: .None,
+        server_version: "v1.31.0",
+        namespaces: ["default"],
+        col_titles: ["NAMESPACE", "NAME", "READY", "STATUS"],
+        rows: [
+            DiskRow {
+                uid: "uid-1",
+                ns: "default",
+                name: "api-1",
+                cells: ["default", "api-1"],
+                tones: [1u8, 0u8],
+            },
+        ],
+    }
+    assert !hydrate_state_from_snapshot(mut st_bad_cells, bad_cells)
+    assert st_bad_cells.all_rows.is_empty()
+
+    // Mismatched tones.len() vs cells.len()
+    let st_bad_tones = AppState.new(false, false, .None, .Some("pods"), "test-ctx", 1_700_000_000i64)
+    let bad_tones = DiskSnapshot {
+        plural: "pods",
+        ns: .None,
+        server_version: "v1.31.0",
+        namespaces: ["default"],
+        col_titles: ["NAMESPACE", "NAME", "READY", "STATUS"],
+        rows: [
+            DiskRow {
+                uid: "uid-1",
+                ns: "default",
+                name: "api-1",
+                cells: ["default", "api-1", "1/1", "Running"],
+                tones: [1u8, 0u8],
+            },
+        ],
+    }
+    assert !hydrate_state_from_snapshot(mut st_bad_tones, bad_tones)
+    assert st_bad_tones.all_rows.is_empty()
+}

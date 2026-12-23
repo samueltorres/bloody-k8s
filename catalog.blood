@@ -1,0 +1,524 @@
+namespace bloody_k8s
+
+/// One navigable Kubernetes resource entry in the TUI catalog (built-in or discovered CRD).
+@derive(std.Eq, std.Show)
+pub struct ResourceKind {
+    pub api_resource: kube.ApiResource,
+    pub singular: str,
+    pub short_names: Vec<str>,
+    pub category: str,
+    pub is_crd: bool = false,
+}
+
+/// Human-readable display label for the command palette and header.
+pub fn ResourceKind.display_name(r: ResourceKind) -> str {
+    if r.api_resource.group.is_empty() {
+        r.api_resource.plural.clone()
+    } else {
+        "${r.api_resource.plural}.${r.api_resource.group}"
+    }
+}
+
+/// Returns whether this resource is namespace-scoped.
+pub fn ResourceKind.is_namespaced(r: ResourceKind) -> bool {
+    r.api_resource.scope is kube.Scope.Namespaced
+}
+
+/// Returns whether this resource supports pod logs (`Pod`).
+pub fn ResourceKind.supports_logs(r: ResourceKind) -> bool {
+    r.api_resource.group.is_empty() && r.api_resource.kind == "Pod"
+}
+
+/// Returns whether this resource supports scaling (`Deployment`, `StatefulSet`, `ReplicaSet`).
+pub fn ResourceKind.supports_scale(r: ResourceKind) -> bool {
+    r.api_resource.group == "apps"
+        && (r.api_resource.kind == "Deployment"
+            || r.api_resource.kind == "StatefulSet"
+            || r.api_resource.kind == "ReplicaSet")
+}
+
+/// Returns whether this resource is a Flux CD CRD (`*.toolkit.fluxcd.io`).
+pub fn ResourceKind.is_flux(r: ResourceKind) -> bool {
+    r.api_resource.group.contains("toolkit.fluxcd.io")
+}
+
+/// Returns whether this resource is a Flux CD source CRD (`source.toolkit.fluxcd.io`).
+pub fn ResourceKind.is_flux_source(r: ResourceKind) -> bool {
+    r.api_resource.group == "source.toolkit.fluxcd.io"
+}
+
+/// Returns whether this resource is a native Helm v3 release (`helm.sh/v3`).
+pub fn ResourceKind.is_helm(r: ResourceKind) -> bool {
+    r.api_resource.group == "helm.sh"
+}
+
+/// Returns whether this resource supports native GitOps actions (Flux / Argo CD).
+pub fn ResourceKind.is_gitops(r: ResourceKind) -> bool {
+    r.is_flux()
+        || (r.api_resource.group == "argoproj.io" && r.api_resource.kind == "Application")
+}
+
+/// Lowercases ASCII letters in `s`.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 0x41 && b <= 0x5A {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Built-in Kubernetes + GitOps resource catalog, available offline and augmented by
+/// `kube.Discovery` when connected to a live cluster.
+pub fn default_catalog() -> Vec<ResourceKind> {
+    [
+        ResourceKind {
+            api_resource: kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced),
+            singular: "pod",
+            short_names: ["po"],
+            category: "workloads",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("apps", "v1", "Deployment", "deployments", kube.Scope.Namespaced),
+            singular: "deployment",
+            short_names: ["deploy", "dp"],
+            category: "workloads",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("apps", "v1", "StatefulSet", "statefulsets", kube.Scope.Namespaced),
+            singular: "statefulset",
+            short_names: ["sts"],
+            category: "workloads",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("apps", "v1", "DaemonSet", "daemonsets", kube.Scope.Namespaced),
+            singular: "daemonset",
+            short_names: ["ds"],
+            category: "workloads",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("apps", "v1", "ReplicaSet", "replicasets", kube.Scope.Namespaced),
+            singular: "replicaset",
+            short_names: ["rs"],
+            category: "workloads",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("batch", "v1", "Job", "jobs", kube.Scope.Namespaced),
+            singular: "job",
+            short_names: ["jo"],
+            category: "workloads",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("batch", "v1", "CronJob", "cronjobs", kube.Scope.Namespaced),
+            singular: "cronjob",
+            short_names: ["cj"],
+            category: "workloads",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("", "v1", "Service", "services", kube.Scope.Namespaced),
+            singular: "service",
+            short_names: ["svc"],
+            category: "network",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("networking.k8s.io", "v1", "Ingress", "ingresses", kube.Scope.Namespaced),
+            singular: "ingress",
+            short_names: ["ing"],
+            category: "network",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("", "v1", "ConfigMap", "configmaps", kube.Scope.Namespaced),
+            singular: "configmap",
+            short_names: ["cm"],
+            category: "config",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("", "v1", "Secret", "secrets", kube.Scope.Namespaced),
+            singular: "secret",
+            short_names: ["sec"],
+            category: "config",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("", "v1", "PersistentVolumeClaim", "persistentvolumeclaims", kube.Scope.Namespaced),
+            singular: "persistentvolumeclaim",
+            short_names: ["pvc"],
+            category: "storage",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("", "v1", "PersistentVolume", "persistentvolumes", kube.Scope.Cluster),
+            singular: "persistentvolume",
+            short_names: ["pv"],
+            category: "storage",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("storage.k8s.io", "v1", "StorageClass", "storageclasses", kube.Scope.Cluster),
+            singular: "storageclass",
+            short_names: ["sc"],
+            category: "storage",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("", "v1", "ServiceAccount", "serviceaccounts", kube.Scope.Namespaced),
+            singular: "serviceaccount",
+            short_names: ["sa"],
+            category: "config",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("autoscaling", "v2", "HorizontalPodAutoscaler", "horizontalpodautoscalers", kube.Scope.Namespaced),
+            singular: "horizontalpodautoscaler",
+            short_names: ["hpa"],
+            category: "workloads",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("policy", "v1", "PodDisruptionBudget", "poddisruptionbudgets", kube.Scope.Namespaced),
+            singular: "poddisruptionbudget",
+            short_names: ["pdb"],
+            category: "workloads",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("networking.k8s.io", "v1", "NetworkPolicy", "networkpolicies", kube.Scope.Namespaced),
+            singular: "networkpolicy",
+            short_names: ["netpol"],
+            category: "network",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("", "v1", "Event", "events", kube.Scope.Namespaced),
+            singular: "event",
+            short_names: ["ev"],
+            category: "cluster",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("", "v1", "Node", "nodes", kube.Scope.Cluster),
+            singular: "node",
+            short_names: ["no"],
+            category: "cluster",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("", "v1", "Namespace", "namespaces", kube.Scope.Cluster),
+            singular: "namespace",
+            short_names: ["ns"],
+            category: "cluster",
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("kustomize.toolkit.fluxcd.io", "v1", "Kustomization", "kustomizations", kube.Scope.Namespaced),
+            singular: "kustomization",
+            short_names: ["ks"],
+            category: "gitops",
+            is_crd: true,
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("helm.toolkit.fluxcd.io", "v2", "HelmRelease", "helmreleases", kube.Scope.Namespaced),
+            singular: "helmrelease",
+            short_names: ["hr"],
+            category: "gitops",
+            is_crd: true,
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("source.toolkit.fluxcd.io", "v1", "GitRepository", "gitrepositories", kube.Scope.Namespaced),
+            singular: "gitrepository",
+            short_names: ["gitrepo", "gr"],
+            category: "gitops",
+            is_crd: true,
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("source.toolkit.fluxcd.io", "v1beta2", "OCIRepository", "ocirepositories", kube.Scope.Namespaced),
+            singular: "ocirepository",
+            short_names: ["ocirepo", "oci"],
+            category: "gitops",
+            is_crd: true,
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("source.toolkit.fluxcd.io", "v1", "HelmRepository", "helmrepositories", kube.Scope.Namespaced),
+            singular: "helmrepository",
+            short_names: ["helmrepo", "hrp"],
+            category: "gitops",
+            is_crd: true,
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("source.toolkit.fluxcd.io", "v1", "HelmChart", "helmcharts", kube.Scope.Namespaced),
+            singular: "helmchart",
+            short_names: ["hc"],
+            category: "gitops",
+            is_crd: true,
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("source.toolkit.fluxcd.io", "v1", "Bucket", "buckets", kube.Scope.Namespaced),
+            singular: "bucket",
+            short_names: ["bkt"],
+            category: "gitops",
+            is_crd: true,
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("notification.toolkit.fluxcd.io", "v1beta3", "Alert", "alerts", kube.Scope.Namespaced),
+            singular: "alert",
+            short_names: ["alert"],
+            category: "gitops",
+            is_crd: true,
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("notification.toolkit.fluxcd.io", "v1beta3", "Provider", "providers", kube.Scope.Namespaced),
+            singular: "provider",
+            short_names: ["prov"],
+            category: "gitops",
+            is_crd: true,
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("notification.toolkit.fluxcd.io", "v1beta3", "Receiver", "receivers", kube.Scope.Namespaced),
+            singular: "receiver",
+            short_names: ["rcv"],
+            category: "gitops",
+            is_crd: true,
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("helm.sh", "v3", "Release", "helm", kube.Scope.Namespaced),
+            singular: "release",
+            short_names: ["helm", "hlm", "releases"],
+            category: "helm",
+            is_crd: false,
+        },
+        ResourceKind {
+            api_resource: kube.ApiResource.new("argoproj.io", "v1alpha1", "Application", "applications", kube.Scope.Namespaced),
+            singular: "application",
+            short_names: ["argoapp", "app", "apps"],
+            category: "gitops",
+            is_crd: true,
+        },
+    ]
+}
+
+priv fn catalog_index_of(cat: Vec<ResourceKind>, group: str, plural: str) -> Option<u64> {
+    for i in 0u64..cat.len() {
+        if cat[i].api_resource.group == group && cat[i].api_resource.plural == plural {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_builtin_k8s_group(group: str) -> bool {
+    group.is_empty()
+        || group == "apps"
+        || group == "batch"
+        || group == "networking.k8s.io"
+        || group == "rbac.authorization.k8s.io"
+        || group == "storage.k8s.io"
+        || group == "policy"
+        || group == "autoscaling"
+        || group == "coordination.k8s.io"
+        || group == "discovery.k8s.io"
+        || group == "events.k8s.io"
+        || group == "certificates.k8s.io"
+        || group == "admissionregistration.k8s.io"
+        || group == "scheduling.k8s.io"
+        || group == "node.k8s.io"
+        || group == "metrics.k8s.io"
+}
+
+/// Merges live `kube.Discovery` resources (including arbitrary cluster CRDs) into the catalog.
+pub fn merge_discovery(mut cat: Vec<ResourceKind>, disc: kube.Discovery) {
+    let all = disc.resources()
+    for i in 0u64..all.len() {
+        let r = all[i]
+        if !r.supports_verb("list") {
+            continue
+        }
+        if catalog_index_of(cat, r.api_resource.group, r.api_resource.plural) is .Some(idx) {
+            // Update preferred version/api_version and merge any new short_names from live cluster discovery
+            let existing = cat[idx].clone()
+            existing.api_resource.version = r.api_resource.version.clone()
+            existing.api_resource.api_version = r.api_resource.api_version.clone()
+            for j in 0u64..r.short_names.len() {
+                let sn = r.short_names[j]
+                let sn_low = ascii_lower(sn)
+                let dup = for k in 0u64..existing.short_names.len() {
+                    if ascii_lower(existing.short_names[k]) == sn_low {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !dup {
+                    existing.short_names.push(sn.clone())
+                }
+            }
+            cat[idx] = existing
+            continue
+        }
+        let is_crd = !is_builtin_k8s_group(r.api_resource.group)
+        let cat_name = if r.api_resource.group.contains("fluxcd.io") || r.api_resource.group == "argoproj.io" {
+            "gitops"
+        } else if !is_crd {
+            "core"
+        } else {
+            "crd"
+        }
+        cat.push(ResourceKind {
+            api_resource: r.api_resource.clone(),
+            singular: r.singular_name.clone(),
+            short_names: r.short_names.clone(),
+            category: cat_name,
+            is_crd,
+        })
+    }
+}
+
+/// Resolves a resource query (`"po"`, `"pods"`, `"Pod"`, `"deploy"`, `"ks"`, `"kustomizations.kustomize.toolkit.fluxcd.io"`).
+pub fn resolve_resource(cat: Vec<ResourceKind>, query: str) -> Option<ResourceKind> {
+    let q = ascii_lower(query.trim())
+    if q.is_empty() {
+        return .None
+    }
+    for i in 0u64..cat.len() {
+        let r = cat[i]
+        if ascii_lower(r.api_resource.plural) == q
+            || ascii_lower(r.api_resource.kind) == q
+            || ascii_lower(r.display_name()) == q
+            || (!r.singular.is_empty() && ascii_lower(r.singular) == q)
+        {
+            return .Some(r.clone())
+        }
+        for j in 0u64..r.short_names.len() {
+            if ascii_lower(r.short_names[j]) == q {
+                return .Some(r.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// One ranked suggestion in the `:command` palette.
+@derive(std.Eq, std.Show)
+pub struct PaletteMatch {
+    pub command: str,
+    pub subtitle: str,
+    pub score: i64,
+}
+
+/// Fuzzy-ranks resource aliases and built-in TUI commands for the `:` command palette.
+pub fn rank_palette(cat: Vec<ResourceKind>, query: str, max_results: u64 = 12) -> Vec<PaletteMatch> {
+    let q = query.trim()
+    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Insensitive)
+    let matches: Vec<PaletteMatch> = []
+
+    // Built-in commands
+    let builtins: Vec<(str, str)> = [
+        ("triage", "Cluster-wide incident triage (!)"),
+        ("rel", "Inspect resource relations (R)"),
+        ("bookmark", "Bookmark snapshot baseline (B)"),
+        ("diff", "Diff against baseline snapshot (D)"),
+        ("pin", "Pin current view to slot 1-9"),
+        ("unpin", "Remove pinned view"),
+        ("pins", "List saved view pins"),
+        ("restart", "Rollout restart workload (o)"),
+        ("rollout", "Deployment rollout history (O)"),
+        ("col", "Customize table columns (:col add NAME PATH [type])"),
+        ("wide", "Toggle wide columns (w)"),
+        ("theme", "Switch color theme (T)"),
+        ("light", "Switch to light appearance mode"),
+        ("dark", "Switch to dark appearance mode"),
+        ("auto", "Follow system appearance mode"),
+        ("appearance", "Cycle appearance mode (auto/dark/light)"),
+        ("reconcile", "Trigger Flux reconciliation (g)"),
+        ("reconcile-source", "Trigger Flux reconciliation with source (G)"),
+        ("ctx", "Switch Kubernetes context"),
+        ("ns", "Switch active namespace"),
+        ("all", "Show all namespaces"),
+        ("readonly", "Toggle read-only guardrail mode"),
+        ("ro", "Toggle read-only guardrail mode"),
+        ("q", "Quit bloody-k8s"),
+        ("quit", "Quit bloody-k8s"),
+    ]
+    for i in 0u64..builtins.len() {
+        let (cmd, desc) = builtins[i]
+        if q.is_empty() {
+            matches.push(PaletteMatch { command: cmd.clone(), subtitle: desc.clone(), score: 10 })
+        } else {
+            let hay = "$cmd $desc"
+            let nb = std.bytes.of_str(q)
+            let hb = std.bytes.of_str(hay)
+            if matcher.score_only(nb.view_of(), hb.view_of()) is .Some(sc) {
+                let bonus = if ascii_lower(cmd) == ascii_lower(q) { 1000i64 } else { 0i64 }
+                matches.push(PaletteMatch { command: cmd.clone(), subtitle: desc.clone(), score: sc + bonus })
+            }
+        }
+    }
+
+    // Count plural occurrences so colliding non-core CRDs emit `plural.group`
+    let plural_counts: Map<str, u64> = Map.new()
+    for i in 0u64..cat.len() {
+        let pl = ascii_lower(cat[i].api_resource.plural)
+        let prev = plural_counts.get_cloned(pl) ?? 0u64
+        plural_counts.insert(pl, prev + 1u64)
+    }
+
+    // Catalog resources (core + CRDs)
+    for i in 0u64..cat.len() {
+        let r = cat[i]
+        let pl_count = plural_counts.get_cloned(ascii_lower(r.api_resource.plural)) ?? 1u64
+        let cmd_str = if !r.api_resource.group.is_empty() && pl_count > 1u64 {
+            r.display_name()
+        } else {
+            r.api_resource.plural.clone()
+        }
+        let short_txt = if r.short_names.is_empty() {
+            ""
+        } else {
+            " (${std.text.join(r.short_names, ", ")})"
+        }
+        let group_txt = if r.api_resource.group.is_empty() {
+            "core/${r.api_resource.version}"
+        } else {
+            "${r.api_resource.group}/${r.api_resource.version}"
+        }
+        let sub = "${r.api_resource.kind}$short_txt  [$group_txt]"
+        if q.is_empty() {
+            let base = if r.is_crd { 20i64 } else { 50i64 }
+            matches.push(PaletteMatch {
+                command: cmd_str,
+                subtitle: sub,
+                score: base,
+            })
+        } else {
+            let hay = "${r.api_resource.plural} ${r.api_resource.kind} ${r.singular} ${std.text.join(r.short_names, " ")} ${r.api_resource.group}"
+            let nb = std.bytes.of_str(q)
+            let hb = std.bytes.of_str(hay)
+            if matcher.score_only(nb.view_of(), hb.view_of()) is .Some(sc) {
+                let ql = ascii_lower(q)
+                let exact = ascii_lower(r.api_resource.plural) == ql
+                    || ascii_lower(r.api_resource.kind) == ql
+                    || (!r.singular.is_empty() && ascii_lower(r.singular) == ql)
+                let short_hit = false
+                for j in 0u64..r.short_names.len() {
+                    if ascii_lower(r.short_names[j]) == ql {
+                        short_hit = true
+                    }
+                }
+                let bonus = if exact || short_hit { 2000i64 } else { 0i64 }
+                matches.push(PaletteMatch {
+                    command: cmd_str,
+                    subtitle: sub,
+                    score: sc + bonus,
+                })
+            }
+        }
+    }
+
+    matches.sort_by { a, b =>
+        if a.score > b.score {
+            Ordering.Less
+        } else if a.score < b.score {
+            Ordering.Greater
+        } else {
+            a.command.cmp(b.command)
+        }
+    }
+
+    if matches.len() > max_results {
+        matches.slice(0, max_results)
+    } else {
+        matches
+    }
+}

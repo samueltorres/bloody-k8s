@@ -1,0 +1,573 @@
+namespace bloody_k8s
+
+/// In-memory realistic Kubernetes cluster dataset for `--demo` mode and headless TUI tests.
+pub struct DemoCluster {
+    pub context_name: str,
+    pub contexts: Vec<str>,
+    pub namespaces: Vec<str>,
+    pub objects: Map<str, Vec<kube.DynamicObject>>,
+    pub logs: Map<str, Vec<str>>,
+    pub now_secs: i64,
+}
+
+priv fn make_obj(
+    api_version: str,
+    kind: str,
+    ns: Option<str>,
+    name: str,
+    uid: str,
+    created: str,
+    labels: Vec<(str, str)>,
+    fields: Vec<(str, str)>,
+    owners: Vec<kube.OwnerReference> = [],
+    annotations: Vec<(str, str)> = [],
+) -> kube.DynamicObject {
+    let lmap: Map<str, str> = Map.new()
+    for i in 0u64..labels.len() {
+        let (k, v) = labels[i]
+        lmap.insert(k.clone(), v.clone())
+    }
+    let amap: Map<str, str> = Map.new()
+    for i in 0u64..annotations.len() {
+        let (k, v) = annotations[i]
+        amap.insert(k.clone(), v.clone())
+    }
+    let data: Map<str, str> = Map.new()
+    for i in 0u64..fields.len() {
+        let (k, v) = fields[i]
+        data.insert(k.clone(), v.clone())
+    }
+    kube.DynamicObject {
+        types: .Some(kube.TypeMeta { api_version: api_version.clone(), kind: kind.clone() }),
+        metadata: kube.ObjectMeta {
+            name: .Some(name.clone()),
+            r#namespace: ns.clone(),
+            uid: .Some(uid.clone()),
+            resource_version: .Some("48219"),
+            creation_timestamp: .Some(created.clone()),
+            labels: lmap,
+            annotations: amap,
+            owner_references: owners.clone(),
+        },
+        data,
+    }
+}
+
+/// Constructs the rich default demo cluster with healthy and failing workloads, nodes, events,
+/// and Flux GitOps CRDs.
+pub fn DemoCluster.default() -> DemoCluster {
+    let objects: Map<str, Vec<kube.DynamicObject>> = Map.new()
+    let logs: Map<str, Vec<str>> = Map.new()
+
+    // Reference timestamp: 2026-12-23T11:00:00Z
+    let now_secs = parse_rfc3339_secs("2026-12-23T11:00:00Z") ?? 0i64
+
+    // 1. Namespaces
+    objects.insert("namespaces", [
+        make_obj("v1", "Namespace", .None, "default", "ns-default", "2026-11-01T00:00:00Z", [], [("status", "{\"phase\":\"Active\"}")]),
+        make_obj("v1", "Namespace", .None, "payments", "ns-payments", "2026-11-15T08:00:00Z", [("env", "prod")], [("status", "{\"phase\":\"Active\"}")]),
+        make_obj("v1", "Namespace", .None, "kube-system", "ns-ks", "2026-11-01T00:00:00Z", [], [("status", "{\"phase\":\"Active\"}")]),
+        make_obj("v1", "Namespace", .None, "flux-system", "ns-flux", "2026-11-02T04:00:00Z", [], [("status", "{\"phase\":\"Active\"}")]),
+    ])
+
+    // 2. Pods
+    objects.insert("pods", [
+        make_obj(
+            "v1", "Pod", .Some("default"), "api-gateway-7f9b8c-x2k9p", "pod-1", "2026-12-20T09:15:00Z",
+            [("app", "api-gateway"), ("tier", "edge"), ("kustomize.toolkit.fluxcd.io/name", "cluster-apps"), ("kustomize.toolkit.fluxcd.io/namespace", "flux-system")],
+            [
+                ("spec", "{\"nodeName\":\"worker-east-1\",\"serviceAccountName\":\"api-gateway\",\"volumes\":[{\"name\":\"cfg\",\"configMap\":{\"name\":\"app-config\"}},{\"name\":\"tls\",\"secret\":{\"secretName\":\"tls-wildcard\"}}],\"initContainers\":[{\"name\":\"init-config\",\"image\":\"busybox:1.36\"}],\"containers\":[{\"name\":\"gateway\",\"image\":\"ghcr.io/acme/api-gateway:v2.4.1\"}]}"),
+                ("status", "{\"phase\":\"Running\",\"podIP\":\"10.42.1.18\",\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"True\"},{\"type\":\"Ready\",\"status\":\"True\"}],\"initContainerStatuses\":[{\"name\":\"init-config\",\"ready\":true,\"restartCount\":0,\"state\":{\"terminated\":{\"exitCode\":0,\"reason\":\"Completed\"}}}],\"containerStatuses\":[{\"name\":\"gateway\",\"ready\":true,\"restartCount\":0,\"state\":{\"running\":{\"startedAt\":\"2026-12-20T09:15:12Z\"}}}]}"),
+            ],
+            [kube.OwnerReference { api_version: "apps/v1", kind: "ReplicaSet", name: "api-gateway-7f9b8c", uid: "rs-1", controller: .Some(true) }],
+        ),
+        make_obj(
+            "v1", "Pod", .Some("payments"), "checkout-worker-6d4c9f-m8q2l", "pod-2", "2026-12-23T08:20:00Z",
+            [("app", "checkout-worker"), ("team", "payments"), ("kustomize.toolkit.fluxcd.io/name", "payments-prod"), ("kustomize.toolkit.fluxcd.io/namespace", "flux-system")],
+            [
+                ("spec", "{\"nodeName\":\"worker-east-2\",\"serviceAccountName\":\"checkout\",\"containers\":[{\"name\":\"worker\",\"image\":\"ghcr.io/acme/checkout-worker:v1.9.0\",\"envFrom\":[{\"configMapRef\":{\"name\":\"stripe-routes\"}},{\"secretRef\":{\"name\":\"db-credentials\"}}]}]}"),
+                ("status", "{\"phase\":\"Running\",\"podIP\":\"10.42.2.44\",\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"True\"},{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"ContainersNotReady\",\"message\":\"containers with unready status: [worker]\"}],\"containerStatuses\":[{\"name\":\"worker\",\"ready\":false,\"restartCount\":14,\"state\":{\"waiting\":{\"reason\":\"CrashLoopBackOff\",\"message\":\"back-off 5m0s restarting failed container=worker\"}},\"lastState\":{\"terminated\":{\"reason\":\"OOMKilled\",\"exitCode\":137}}}]}"),
+            ],
+            [kube.OwnerReference { api_version: "apps/v1", kind: "ReplicaSet", name: "checkout-worker-6d4c9f", uid: "rs-2", controller: .Some(true) }],
+        ),
+        make_obj(
+            "v1", "Pod", .Some("payments"), "ledger-sync-5b7a1d-9p4rv", "pod-3", "2026-12-23T10:42:00Z",
+            [("app", "ledger-sync"), ("team", "payments")],
+            [
+                ("spec", "{\"nodeName\":\"worker-east-1\",\"containers\":[{\"name\":\"sync\",\"image\":\"ghcr.io/acme/ledger-sync:v9.9.9-missing\"}]}"),
+                ("status", "{\"phase\":\"Pending\",\"podIP\":\"\",\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"True\"},{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"ContainersNotReady\"}],\"containerStatuses\":[{\"name\":\"sync\",\"ready\":false,\"restartCount\":0,\"state\":{\"waiting\":{\"reason\":\"ImagePullBackOff\",\"message\":\"Back-off pulling image ghcr.io/acme/ledger-sync:v9.9.9-missing\"}}}]}"),
+            ],
+        ),
+        make_obj(
+            "v1", "Pod", .Some("payments"), "billing-batch-8c2e4f-7w1zt", "pod-4", "2026-12-23T10:55:00Z",
+            [("app", "billing-batch")],
+            [
+                ("spec", "{\"containers\":[{\"name\":\"batch\",\"image\":\"ghcr.io/acme/billing:v3.1.0\"}]}"),
+                ("status", "{\"phase\":\"Pending\",\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"False\",\"reason\":\"Unschedulable\",\"message\":\"0/3 nodes are available: 2 Insufficient memory, 1 node(s) had untolerated taint control-plane.\"}]}"),
+            ],
+        ),
+        make_obj(
+            "v1", "Pod", .Some("kube-system"), "coredns-5dd5756b68-k9r2v", "pod-5", "2026-11-01T00:05:00Z",
+            [("k8s-app", "kube-dns")],
+            [
+                ("spec", "{\"nodeName\":\"control-plane-1\",\"containers\":[{\"name\":\"coredns\",\"image\":\"registry.k8s.io/coredns/coredns:v1.11.3\"}]}"),
+                ("status", "{\"phase\":\"Running\",\"podIP\":\"10.42.0.3\",\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"True\"},{\"type\":\"Ready\",\"status\":\"True\"}],\"containerStatuses\":[{\"name\":\"coredns\",\"ready\":true,\"restartCount\":0,\"state\":{\"running\":{}}}]}"),
+            ],
+        ),
+        make_obj(
+            "v1", "Pod", .Some("flux-system"), "kustomize-controller-7c4d8b-2x5np", "pod-6", "2026-12-10T14:00:00Z",
+            [("app", "kustomize-controller")],
+            [
+                ("spec", "{\"nodeName\":\"worker-east-1\",\"containers\":[{\"name\":\"manager\",\"image\":\"ghcr.io/fluxcd/kustomize-controller:v1.4.0\"}]}"),
+                ("status", "{\"phase\":\"Running\",\"podIP\":\"10.42.1.7\",\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"True\"},{\"type\":\"Ready\",\"status\":\"True\"}],\"containerStatuses\":[{\"name\":\"manager\",\"ready\":true,\"restartCount\":0,\"state\":{\"running\":{}}}]}"),
+            ],
+        ),
+    ])
+
+    // 3. Deployments
+    objects.insert("deployments", [
+        make_obj(
+            "apps/v1", "Deployment", .Some("default"), "api-gateway", "dep-1", "2026-11-20T10:00:00Z",
+            [("app", "api-gateway")],
+            [
+                ("spec", "{\"replicas\":3,\"selector\":{\"matchLabels\":{\"app\":\"api-gateway\"}},\"strategy\":{\"type\":\"RollingUpdate\"}}"),
+                ("status", "{\"replicas\":3,\"updatedReplicas\":3,\"readyReplicas\":3,\"availableReplicas\":3,\"conditions\":[{\"type\":\"Available\",\"status\":\"True\"},{\"type\":\"Progressing\",\"status\":\"True\"}]}"),
+            ],
+            [],
+            [("deployment.kubernetes.io/revision", "3")],
+        ),
+        make_obj(
+            "apps/v1", "Deployment", .Some("payments"), "checkout-worker", "dep-2", "2026-12-01T12:00:00Z",
+            [("app", "checkout-worker")],
+            [
+                ("spec", "{\"replicas\":3,\"selector\":{\"matchLabels\":{\"app\":\"checkout-worker\"}},\"strategy\":{\"type\":\"RollingUpdate\"}}"),
+                ("status", "{\"replicas\":3,\"updatedReplicas\":2,\"readyReplicas\":1,\"availableReplicas\":1,\"conditions\":[{\"type\":\"Available\",\"status\":\"False\",\"reason\":\"MinimumReplicasUnavailable\",\"message\":\"Deployment does not have minimum availability.\"},{\"type\":\"Progressing\",\"status\":\"False\",\"reason\":\"ProgressDeadlineExceeded\",\"message\":\"ReplicaSet checkout-worker-6d4c9f has timed out progressing.\"}]}"),
+            ],
+            [],
+            [("deployment.kubernetes.io/revision", "2")],
+        ),
+        make_obj(
+            "apps/v1", "Deployment", .Some("payments"), "ledger-sync", "dep-3", "2026-12-23T10:40:00Z",
+            [("app", "ledger-sync")],
+            [
+                ("spec", "{\"replicas\":2,\"selector\":{\"matchLabels\":{\"app\":\"ledger-sync\"}},\"strategy\":{\"type\":\"RollingUpdate\"}}"),
+                ("status", "{\"replicas\":2,\"updatedReplicas\":2,\"readyReplicas\":0,\"availableReplicas\":0,\"conditions\":[{\"type\":\"Available\",\"status\":\"False\",\"reason\":\"MinimumReplicasUnavailable\"}]}"),
+            ],
+            [],
+            [("deployment.kubernetes.io/revision", "1")],
+        ),
+    ])
+
+    // 3b. ReplicaSets (rollout revision history)
+    objects.insert("replicasets", [
+        make_obj(
+            "apps/v1", "ReplicaSet", .Some("default"), "api-gateway-7f9b8c", "rs-1", "2026-12-20T09:15:00Z",
+            [("app", "api-gateway")],
+            [
+                ("spec", "{\"replicas\":3,\"template\":{\"spec\":{\"containers\":[{\"name\":\"gateway\",\"image\":\"ghcr.io/acme/api-gateway:v2.4.1\"}]}}}"),
+                ("status", "{\"replicas\":3,\"readyReplicas\":3}"),
+            ],
+            [kube.OwnerReference { api_version: "apps/v1", kind: "Deployment", name: "api-gateway", uid: "dep-1", controller: .Some(true) }],
+            [("deployment.kubernetes.io/revision", "3"), ("kubernetes.io/change-cause", "upgrade to v2.4.1")],
+        ),
+        make_obj(
+            "apps/v1", "ReplicaSet", .Some("default"), "api-gateway-6a1d2e", "rs-1b", "2026-12-10T11:00:00Z",
+            [("app", "api-gateway")],
+            [
+                ("spec", "{\"replicas\":0,\"template\":{\"spec\":{\"containers\":[{\"name\":\"gateway\",\"image\":\"ghcr.io/acme/api-gateway:v2.3.0\"}]}}}"),
+                ("status", "{\"replicas\":0,\"readyReplicas\":0}"),
+            ],
+            [kube.OwnerReference { api_version: "apps/v1", kind: "Deployment", name: "api-gateway", uid: "dep-1", controller: .Some(true) }],
+            [("deployment.kubernetes.io/revision", "2"), ("kubernetes.io/change-cause", "enable TLS 1.3")],
+        ),
+        make_obj(
+            "apps/v1", "ReplicaSet", .Some("payments"), "checkout-worker-6d4c9f", "rs-2", "2026-12-23T08:20:00Z",
+            [("app", "checkout-worker")],
+            [
+                ("spec", "{\"replicas\":2,\"template\":{\"spec\":{\"containers\":[{\"name\":\"worker\",\"image\":\"ghcr.io/acme/checkout-worker:v1.9.0\"}]}}}"),
+                ("status", "{\"replicas\":2,\"readyReplicas\":1}"),
+            ],
+            [kube.OwnerReference { api_version: "apps/v1", kind: "Deployment", name: "checkout-worker", uid: "dep-2", controller: .Some(true) }],
+            [("deployment.kubernetes.io/revision", "2"), ("kubernetes.io/change-cause", "bump GOMEMLIMIT to 256MiB")],
+        ),
+        make_obj(
+            "apps/v1", "ReplicaSet", .Some("payments"), "checkout-worker-4e2a1b", "rs-2b", "2026-12-01T12:00:00Z",
+            [("app", "checkout-worker")],
+            [
+                ("spec", "{\"replicas\":1,\"template\":{\"spec\":{\"containers\":[{\"name\":\"worker\",\"image\":\"ghcr.io/acme/checkout-worker:v1.8.4\"}]}}}"),
+                ("status", "{\"replicas\":1,\"readyReplicas\":1}"),
+            ],
+            [kube.OwnerReference { api_version: "apps/v1", kind: "Deployment", name: "checkout-worker", uid: "dep-2", controller: .Some(true) }],
+            [("deployment.kubernetes.io/revision", "1"), ("kubernetes.io/change-cause", "initial deploy")],
+        ),
+    ])
+
+    // 4. Services
+    objects.insert("services", [
+        make_obj(
+            "v1", "Service", .Some("default"), "api-gateway", "svc-1", "2026-11-20T10:00:00Z",
+            [("app", "api-gateway")],
+            [("spec", "{\"type\":\"LoadBalancer\",\"clusterIP\":\"10.96.10.12\",\"selector\":{\"app\":\"api-gateway\"},\"ports\":[{\"port\":443,\"protocol\":\"TCP\"},{\"port\":80,\"protocol\":\"TCP\"}]}")],
+        ),
+        make_obj(
+            "v1", "Service", .Some("payments"), "checkout-svc", "svc-2", "2026-12-01T12:00:00Z",
+            [("app", "checkout-worker")],
+            [("spec", "{\"type\":\"ClusterIP\",\"clusterIP\":\"10.96.42.88\",\"selector\":{\"app\":\"checkout-worker\"},\"ports\":[{\"port\":8080,\"protocol\":\"TCP\"}]}")],
+        ),
+        make_obj(
+            "v1", "Service", .Some("kube-system"), "kube-dns", "svc-3", "2026-11-01T00:00:00Z",
+            [("k8s-app", "kube-dns")],
+            [("spec", "{\"type\":\"ClusterIP\",\"clusterIP\":\"10.96.0.10\",\"selector\":{\"k8s-app\":\"kube-dns\"},\"ports\":[{\"port\":53,\"protocol\":\"UDP\"},{\"port\":53,\"protocol\":\"TCP\"}]}")],
+        ),
+    ])
+
+    // 5. Nodes
+    objects.insert("nodes", [
+        make_obj(
+            "v1", "Node", .None, "control-plane-1", "node-1", "2026-11-01T00:00:00Z",
+            [("node-role.kubernetes.io/control-plane", "")],
+            [("status", "{\"nodeInfo\":{\"kubeletVersion\":\"v1.31.2\"},\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"},{\"type\":\"MemoryPressure\",\"status\":\"False\"},{\"type\":\"DiskPressure\",\"status\":\"False\"}]}")],
+        ),
+        make_obj(
+            "v1", "Node", .None, "worker-east-1", "node-2", "2026-11-01T00:05:00Z",
+            [("node-role.kubernetes.io/worker", "")],
+            [("status", "{\"nodeInfo\":{\"kubeletVersion\":\"v1.31.2\"},\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"},{\"type\":\"MemoryPressure\",\"status\":\"False\"},{\"type\":\"DiskPressure\",\"status\":\"False\"}]}")],
+        ),
+        make_obj(
+            "v1", "Node", .None, "worker-east-2", "node-3", "2026-11-01T00:05:00Z",
+            [("node-role.kubernetes.io/worker", "")],
+            [("status", "{\"nodeInfo\":{\"kubeletVersion\":\"v1.31.2\"},\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"},{\"type\":\"MemoryPressure\",\"status\":\"True\",\"reason\":\"KubeletHasInsufficientMemory\",\"message\":\"kubelet has insufficient memory available\"},{\"type\":\"DiskPressure\",\"status\":\"False\"}]}")],
+        ),
+    ])
+
+    // 6. Events
+    objects.insert("events", [
+        make_obj(
+            "v1", "Event", .Some("payments"), "checkout-worker.oom", "ev-1", "2026-12-23T10:54:00Z", [],
+            [
+                ("type", "\"Warning\""),
+                ("reason", "\"BackOff\""),
+                ("message", "\"Back-off restarting failed container worker in pod checkout-worker-6d4c9f-m8q2l\""),
+                ("involvedObject", "{\"kind\":\"Pod\",\"namespace\":\"payments\",\"name\":\"checkout-worker-6d4c9f-m8q2l\"}"),
+            ],
+        ),
+        make_obj(
+            "v1", "Event", .Some("payments"), "ledger-sync.pull", "ev-2", "2026-12-23T10:45:00Z", [],
+            [
+                ("type", "\"Warning\""),
+                ("reason", "\"Failed\""),
+                ("message", "\"Failed to pull image ghcr.io/acme/ledger-sync:v9.9.9-missing: manifest unknown\""),
+                ("involvedObject", "{\"kind\":\"Pod\",\"namespace\":\"payments\",\"name\":\"ledger-sync-5b7a1d-9p4rv\"}"),
+            ],
+        ),
+        make_obj(
+            "v1", "Event", .Some("payments"), "billing-batch.sched", "ev-3", "2026-12-23T10:56:00Z", [],
+            [
+                ("type", "\"Warning\""),
+                ("reason", "\"FailedScheduling\""),
+                ("message", "\"0/3 nodes are available: 2 Insufficient memory, 1 untolerated taint.\""),
+                ("involvedObject", "{\"kind\":\"Pod\",\"namespace\":\"payments\",\"name\":\"billing-batch-8c2e4f-7w1zt\"}"),
+            ],
+        ),
+        make_obj(
+            "v1", "Event", .Some("default"), "api-gateway.started", "ev-4", "2026-12-20T09:15:15Z", [],
+            [
+                ("type", "\"Normal\""),
+                ("reason", "\"Started\""),
+                ("message", "\"Started container gateway\""),
+                ("involvedObject", "{\"kind\":\"Pod\",\"namespace\":\"default\",\"name\":\"api-gateway-7f9b8c-x2k9p\"}"),
+            ],
+        ),
+    ])
+
+    // 7. ConfigMaps & Secrets
+    objects.insert("configmaps", [
+        make_obj("v1", "ConfigMap", .Some("default"), "app-config", "cm-1", "2026-12-05T11:00:00Z", [], [("data", "{\"LOG_LEVEL\":\"info\",\"REGION\":\"us-east-1\",\"TIMEOUT_MS\":\"3000\"}")]),
+        make_obj("v1", "ConfigMap", .Some("payments"), "stripe-routes", "cm-2", "2026-12-12T16:00:00Z", [], [("data", "{\"WEBHOOK_URL\":\"https://api.acme.internal/stripe\"}")]),
+    ])
+    objects.insert("secrets", [
+        make_obj("v1", "Secret", .Some("payments"), "db-credentials", "sec-1", "2026-11-15T08:05:00Z", [], [("type", "\"Opaque\""), ("data", "{\"username\":\"YWRtaW4=\",\"password\":\"c2VjcmV0\"}")]),
+        make_obj("v1", "Secret", .Some("default"), "tls-wildcard", "sec-2", "2026-11-20T10:00:00Z", [], [("type", "\"kubernetes.io/tls\""), ("data", "{\"tls.crt\":\"LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCkRFTU8KLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=\",\"tls.key\":\"LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCkRFTU8KLS0tLS1FTkQgUFJJVkFURSBLRVktLS0tLQo=\"}")]),
+    ])
+
+    // 8. Flux GitOps Sources, Kustomizations & HelmReleases (CRDs!)
+    objects.insert("gitrepositories", [
+        make_obj(
+            "source.toolkit.fluxcd.io/v1", "GitRepository", .Some("flux-system"), "platform-infra", "gr-1", "2026-10-12T08:00:00Z", [],
+            [
+                ("spec", "{\"interval\":\"1m\",\"suspend\":false,\"url\":\"https://github.com/acme/platform-infra.git\",\"ref\":{\"branch\":\"main\"}}"),
+                ("status", "{\"lastHandledReconcileAt\":\"2026-12-23T10:50:00Z\",\"artifact\":{\"revision\":\"main@sha1:9f82c1a4b3d2\"},\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\",\"reason\":\"Succeeded\",\"message\":\"stored artifact for revision 'main@sha1:9f82c1a4b3d2'\"}]}"),
+            ],
+        ),
+        make_obj(
+            "source.toolkit.fluxcd.io/v1", "GitRepository", .Some("flux-system"), "payments-repo", "gr-2", "2026-11-05T11:20:00Z", [],
+            [
+                ("spec", "{\"interval\":\"1m\",\"suspend\":false,\"url\":\"https://github.com/acme/payments.git\",\"ref\":{\"branch\":\"prod\"}}"),
+                ("status", "{\"lastHandledReconcileAt\":\"2026-12-23T10:52:00Z\",\"artifact\":{\"revision\":\"prod@sha1:4d71e9b0a1c3\"},\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\",\"reason\":\"Succeeded\",\"message\":\"stored artifact for revision 'prod@sha1:4d71e9b0a1c3'\"}]}"),
+            ],
+        ),
+    ])
+    objects.insert("helmrepositories", [
+        make_obj(
+            "source.toolkit.fluxcd.io/v1", "HelmRepository", .Some("flux-system"), "bitnami", "hrp-1", "2026-10-12T08:05:00Z", [],
+            [
+                ("spec", "{\"interval\":\"30m\",\"suspend\":false,\"url\":\"https://charts.bitnami.com/bitnami\"}"),
+                ("status", "{\"lastHandledReconcileAt\":\"2026-12-23T10:30:00Z\",\"artifact\":{\"revision\":\"sha256:88a1c3f4d9e201b4\"},\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\",\"reason\":\"Succeeded\",\"message\":\"stored artifact for index\"}]}"),
+            ],
+        ),
+    ])
+    objects.insert("kustomizations", [
+        make_obj(
+            "kustomize.toolkit.fluxcd.io/v1", "Kustomization", .Some("flux-system"), "cluster-apps", "ks-1", "2026-11-02T04:10:00Z", [],
+            [
+                ("spec", "{\"interval\":\"10m\",\"prune\":true,\"suspend\":false,\"path\":\"./clusters/prod/apps\",\"sourceRef\":{\"kind\":\"GitRepository\",\"name\":\"platform-infra\",\"namespace\":\"flux-system\"}}"),
+                ("status", "{\"lastHandledReconcileAt\":\"2026-12-23T10:50:00Z\",\"lastAppliedRevision\":\"main@sha1:9f82c1a4b3d2\",\"lastAttemptedRevision\":\"main@sha1:9f82c1a4b3d2\",\"inventory\":{\"entries\":[{\"id\":\"default_api-gateway_apps_Deployment\"}]},\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\",\"reason\":\"ReconciliationSucceeded\",\"message\":\"Applied revision: main@sha1:9f82c1a\"}]}"),
+            ],
+        ),
+        make_obj(
+            "kustomize.toolkit.fluxcd.io/v1", "Kustomization", .Some("flux-system"), "payments-prod", "ks-2", "2026-12-18T19:30:00Z", [],
+            [
+                ("spec", "{\"interval\":\"5m\",\"prune\":true,\"suspend\":true,\"path\":\"./apps/payments/prod\",\"sourceRef\":{\"kind\":\"GitRepository\",\"name\":\"payments-repo\",\"namespace\":\"flux-system\"},\"dependsOn\":[{\"name\":\"cluster-apps\",\"namespace\":\"flux-system\"}]}"),
+                ("status", "{\"lastHandledReconcileAt\":\"2026-12-23T10:40:00Z\",\"lastAppliedRevision\":\"prod@sha1:2a11c8e\",\"lastAttemptedRevision\":\"prod@sha1:4d71e9b\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"ReconciliationFailed\",\"message\":\"Deployment/payments/ledger-sync dry-run failed: image policy violation\"}]}"),
+            ],
+        ),
+    ])
+    objects.insert("helmreleases", [
+        make_obj(
+            "helm.toolkit.fluxcd.io/v2", "HelmRelease", .Some("payments"), "payments-cache", "hr-1", "2026-11-18T14:00:00Z", [],
+            [
+                ("spec", "{\"interval\":\"15m\",\"suspend\":false,\"chart\":{\"spec\":{\"chart\":\"redis\",\"version\":\"19.6.x\",\"sourceRef\":{\"kind\":\"HelmRepository\",\"name\":\"bitnami\",\"namespace\":\"flux-system\"}}},\"sourceRef\":{\"kind\":\"HelmRepository\",\"name\":\"bitnami\",\"namespace\":\"flux-system\"}}"),
+                ("status", "{\"lastHandledReconcileAt\":\"2026-12-23T10:45:00Z\",\"lastAppliedRevision\":\"19.6.2\",\"lastAttemptedRevision\":\"19.6.2\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\",\"reason\":\"UpgradeSucceeded\",\"message\":\"Helm upgrade succeeded for release payments/payments-cache.v4\"}]}"),
+            ],
+        ),
+    ])
+
+    // 9. Native Helm v3 Releases
+    objects.insert("helm", [
+        make_obj(
+            "helm.sh/v3", "Release", .Some("default"), "ingress-nginx", "helm/default/ingress-nginx", "2026-10-20T09:00:00Z",
+            [("app.kubernetes.io/managed-by", "Helm"), ("helm.sh/release-name", "ingress-nginx")],
+            [
+                ("status", "{\"status\":\"deployed\",\"revision\":7,\"revisions\":7,\"chart\":\"ingress-nginx-4.11.2\",\"appVersion\":\"1.11.2\",\"history\":[{\"revision\":7,\"status\":\"deployed\"},{\"revision\":6,\"status\":\"superseded\"}]}"),
+            ],
+        ),
+        make_obj(
+            "helm.sh/v3", "Release", .Some("payments"), "postgresql", "helm/payments/postgresql", "2026-11-14T16:30:00Z",
+            [("app.kubernetes.io/managed-by", "Helm"), ("helm.sh/release-name", "postgresql")],
+            [
+                ("status", "{\"status\":\"failed\",\"revision\":4,\"revisions\":4,\"chart\":\"postgresql-15.5.0\",\"appVersion\":\"16.3.0\",\"history\":[{\"revision\":4,\"status\":\"failed\"},{\"revision\":3,\"status\":\"deployed\"}]}"),
+            ],
+        ),
+        make_obj(
+            "helm.sh/v3", "Release", .Some("kube-system"), "metrics-server", "helm/kube-system/metrics-server", "2026-10-05T12:00:00Z",
+            [("app.kubernetes.io/managed-by", "Helm"), ("helm.sh/release-name", "metrics-server")],
+            [
+                ("status", "{\"status\":\"deployed\",\"revision\":2,\"revisions\":2,\"chart\":\"metrics-server-3.12.1\",\"appVersion\":\"0.7.1\",\"history\":[{\"revision\":2,\"status\":\"deployed\"},{\"revision\":1,\"status\":\"superseded\"}]}"),
+            ],
+        ),
+    ])
+
+    // Pod logs
+    logs.insert("default/api-gateway-7f9b8c-x2k9p", [
+        "2026-12-23T10:58:01Z INFO  gateway listening on :8443 (TLS 1.3)",
+        "2026-12-23T10:58:14Z INFO  GET /v1/healthz 200 1.2ms",
+        "2026-12-23T10:59:02Z INFO  POST /v1/orders 201 18.4ms trace_id=9a21f0",
+        "2026-12-23T10:59:45Z INFO  GET /v1/catalog 200 4.7ms",
+        "{\"level\":\"info\",\"ts\":\"2026-12-23T10:59:50Z\",\"msg\":\"order accepted\",\"status\":201,\"route\":\"/v1/orders\"}",
+    ])
+    logs.insert("payments/checkout-worker-6d4c9f-m8q2l", [
+        "2026-12-23T10:52:10Z INFO  checkout-worker v1.9.0 starting (GOMEMLIMIT=256MiB)",
+        "2026-12-23T10:52:12Z INFO  connected to postgres://payments-db:5432",
+        "2026-12-23T10:53:40Z WARN  batch buffer grew to 218 MiB (pending=48210)",
+        "2026-12-23T10:53:49Z ERROR allocation spike in reconcile_invoices() — RSS 255 MiB",
+        "fatal error: runtime: out of memory (killed by cgroup OOM killer, exit 137)",
+    ])
+    logs.insert("payments/ledger-sync-5b7a1d-9p4rv", [
+        "(container 'sync' has not started yet: ImagePullBackOff)",
+    ])
+
+    DemoCluster {
+        context_name: "prod-us-east-1 (demo)",
+        contexts: ["prod-us-east-1 (demo)", "staging-eu-west-1 (demo)", "kind-local (demo)"],
+        namespaces: ["default", "payments", "kube-system", "flux-system"],
+        objects,
+        logs,
+        now_secs,
+    }
+}
+
+/// Lists objects for `plural`, optionally filtered by `ns` (`.None` = all namespaces).
+pub fn DemoCluster.list(c: DemoCluster, plural: str, ns: Option<str>) -> Vec<kube.DynamicObject> {
+    let .Some(all) = c.objects.get_cloned(plural) else { return [] }
+    let .Some(target_ns) = ns else { return all }
+    let out: Vec<kube.DynamicObject> = []
+    for i in 0u64..all.len() {
+        let obj = all[i]
+        if obj.metadata.r#namespace is .Some(ons) {
+            if ons == target_ns {
+                out.push(obj.clone())
+            }
+        } else {
+            out.push(obj.clone())
+        }
+    }
+    out
+}
+
+/// Deletes an object by `(plural, ns, name)` in the demo cluster. Returns `true` if deleted.
+pub fn DemoCluster.delete(mut c: DemoCluster, plural: str, ns: str, name: str) -> bool {
+    let .Some(all) = c.objects.get_cloned(plural) else { return false }
+    let next: Vec<kube.DynamicObject> = []
+    let removed = false
+    for i in 0u64..all.len() {
+        let obj = all[i]
+        let ons = obj.metadata.r#namespace ?? ""
+        let oname = obj.metadata.name ?? ""
+        if oname == name && (ns.is_empty() || ons == ns) && !removed {
+            removed = true
+        } else {
+            next.push(obj.clone())
+        }
+    }
+    if removed {
+        c.objects.insert(plural.clone(), move next)
+    }
+    removed
+}
+
+priv fn json_set_object_field(raw: str, key: str, val: std.json.Value) -> str {
+    if (try std.json.Value.parse(raw)) is .Ok(std.json.Value.Object { keys, values }) {
+        let new_keys: Vec<str> = Vec.with_capacity(keys.len() + 1u64)
+        let new_vals: Vec<std.json.Value> = Vec.with_capacity(values.len() + 1u64)
+        let found = false
+        for i in 0u64..keys.len() {
+            if keys[i] == key {
+                new_keys.push(keys[i].clone())
+                new_vals.push(val.clone())
+                found = true
+            } else {
+                new_keys.push(keys[i].clone())
+                new_vals.push(values[i].clone())
+            }
+        }
+        if !found {
+            new_keys.push(key.clone())
+            new_vals.push(val.clone())
+        }
+        let updated = std.json.Value.Object { keys: new_keys.items, values: new_vals.items }
+        return updated.encode()
+    }
+    let ks: Vec<str> = [key.clone()]
+    let vs: Vec<std.json.Value> = [val.clone()]
+    let fallback = std.json.Value.Object { keys: ks.items, values: vs.items }
+    fallback.encode()
+}
+
+/// Toggles `spec.suspend` on a Flux GitOps resource in the demo cluster. Returns new state.
+pub fn DemoCluster.toggle_suspend(mut c: DemoCluster, plural: str, ns: str, name: str) -> Option<bool> {
+    let .Some(all) = c.objects.get_cloned(plural) else { return .None }
+    let result: Option<bool> = .None
+    for i in 0u64..all.len() {
+        let obj = all[i].clone()
+        let ons = obj.metadata.r#namespace ?? ""
+        let oname = obj.metadata.name ?? ""
+        if oname == name && (ns.is_empty() || ons == ns) {
+            let cur_susp = if parse_obj_field(obj, "spec") is .Some(sp) {
+                json_bool(sp, "suspend") ?? false
+            } else {
+                false
+            }
+            let next_susp = !cur_susp
+            let old_spec = obj.data.get_cloned("spec") ?? "{}"
+            let next_spec = json_set_object_field(old_spec, "suspend", std.json.Value.Bool { value: next_susp })
+            all[i] = obj.with_field("spec", next_spec)
+            result = .Some(next_susp)
+        }
+    }
+    if result.is_some() {
+        c.objects.insert(plural.clone(), move all)
+    }
+    result
+}
+
+/// Requests reconciliation on a Flux resource in the demo cluster by setting
+/// `metadata.annotations["reconcile.fluxcd.io/requestedAt"]`.
+pub fn DemoCluster.reconcile(mut c: DemoCluster, plural: str, ns: str, name: str, requested_at: str) -> bool {
+    let .Some(all) = c.objects.get_cloned(plural) else { return false }
+    let updated = false
+    for i in 0u64..all.len() {
+        let obj = all[i].clone()
+        let ons = obj.metadata.r#namespace ?? ""
+        let oname = obj.metadata.name ?? ""
+        if oname == name && (ns.is_empty() || ons == ns) {
+            let meta = obj.metadata
+            meta.annotations.insert("reconcile.fluxcd.io/requestedAt", requested_at.clone())
+            obj.metadata = meta
+            all[i] = obj
+            updated = true
+        }
+    }
+    if updated {
+        c.objects.insert(plural.clone(), move all)
+    }
+    updated
+}
+
+/// Scales `spec.replicas` by `delta` (clamped >= 0) on a workload in the demo cluster.
+pub fn DemoCluster.scale(mut c: DemoCluster, plural: str, ns: str, name: str, delta: i64) -> Option<i64> {
+    let .Some(all) = c.objects.get_cloned(plural) else { return .None }
+    let result: Option<i64> = .None
+    for i in 0u64..all.len() {
+        let obj = all[i].clone()
+        let ons = obj.metadata.r#namespace ?? ""
+        let oname = obj.metadata.name ?? ""
+        if oname == name && (ns.is_empty() || ons == ns) {
+            let cur = if parse_obj_field(obj, "spec") is .Some(sp) {
+                json_i64(sp, "replicas") ?? 1
+            } else {
+                1
+            }
+            let next_rep = if cur + delta < 0 { 0i64 } else { cur + delta }
+            let old_spec = obj.data.get_cloned("spec") ?? "{}"
+            let next_spec = json_set_object_field(old_spec, "replicas", std.json.Value.from_i64(next_rep))
+            all[i] = obj.with_field("spec", next_spec)
+            result = .Some(next_rep)
+        }
+    }
+    if result.is_some() {
+        c.objects.insert(plural.clone(), move all)
+    }
+    result
+}
+
+/// Triggers a rollout restart on a workload in the demo cluster by recording
+/// `metadata.annotations["kubectl.kubernetes.io/restartedAt"]`.
+pub fn DemoCluster.rollout_restart(mut c: DemoCluster, plural: str, ns: str, name: str, restarted_at: str) -> bool {
+    let .Some(all) = c.objects.get_cloned(plural) else { return false }
+    let updated = false
+    for i in 0u64..all.len() {
+        let obj = all[i].clone()
+        let ons = obj.metadata.r#namespace ?? ""
+        let oname = obj.metadata.name ?? ""
+        if oname == name && (ns.is_empty() || ons == ns) {
+            let meta = obj.metadata
+            meta.annotations.insert("kubectl.kubernetes.io/restartedAt", restarted_at.clone())
+            obj.metadata = meta
+            all[i] = obj
+            updated = true
+        }
+    }
+    if updated {
+        c.objects.insert(plural.clone(), move all)
+    }
+    updated
+}
+
+/// Returns demo logs for `(ns, name)`.
+pub fn DemoCluster.get_logs(c: DemoCluster, ns: str, name: str) -> Vec<str> {
+    if c.logs.get_cloned("$ns/$name") is .Some(lines) {
+        lines
+    } else {
+        ["(no logs recorded for $ns/$name)"]
+    }
+}

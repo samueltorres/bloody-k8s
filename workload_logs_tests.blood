@@ -1,0 +1,198 @@
+namespace bloody_k8s
+
+priv fn wlt_make_obj(
+    api_version: str,
+    kind: str,
+    ns: Option<str>,
+    name: str,
+    labels: Vec<(str, str)>,
+    spec_json: Option<str>,
+) -> kube.DynamicObject {
+    let lmap: Map<str, str> = Map.new()
+    for i in 0u64..labels.len() {
+        let (k, v) = labels[i]
+        lmap.insert(k.clone(), v.clone())
+    }
+    let data: Map<str, str> = Map.new()
+    if spec_json is .Some(sp) {
+        data.insert("spec", sp.clone())
+    }
+    kube.DynamicObject {
+        types: .Some(kube.TypeMeta { api_version: api_version.clone(), kind: kind.clone() }),
+        metadata: kube.ObjectMeta {
+            name: .Some(name.clone()),
+            r#namespace: ns.clone(),
+            labels: lmap,
+        },
+        data,
+    }
+}
+
+test "extract_pod_containers returns regular, init, and ephemeral containers deduplicated in order" {
+    let pod = wlt_make_obj(
+        "v1",
+        "Pod",
+        .Some("default"),
+        "web-0",
+        [],
+        .Some("{\"containers\":[{\"name\":\"app\"},{\"name\":\"sidecar\"},{\"name\":\"app\"}],\"initContainers\":[{\"name\":\"migrate\"},{\"name\":\"sidecar\"},{\"name\":\"seed\"}],\"ephemeralContainers\":[{\"name\":\"debugger\"},{\"name\":\"app\"}]}"),
+    )
+    let names = extract_pod_containers(pod)
+    assert names == ["app", "sidecar", "migrate", "seed", "debugger"]
+
+    let empty_pod = wlt_make_obj("v1", "Pod", .Some("default"), "bare-0", [], .None)
+    assert extract_pod_containers(empty_pod).is_empty()
+}
+
+test "kind_supports_workload_logs matches core workloads and services only" {
+    let cat = default_catalog()
+    let supported: Vec<str> = ["po", "deploy", "sts", "ds", "rs", "jo", "svc"]
+    for i in 0u64..supported.len() {
+        let rk = resolve_resource(cat, supported[i])
+        assert rk is .Some(k) && kind_supports_workload_logs(k)
+    }
+
+    let unsupported: Vec<str> = ["cm", "sec", "no", "ns", "ing", "ev", "cj", "ks"]
+    for i in 0u64..unsupported.len() {
+        let rk = resolve_resource(cat, unsupported[i])
+        assert rk is .Some(k) && !kind_supports_workload_logs(k)
+    }
+}
+
+test "resolve_workload_pods matches Deployment, Service, and Pod in same namespace sorted by name" {
+    let pods: Vec<kube.DynamicObject> = [
+        wlt_make_obj("v1", "Pod", .Some("payments"), "checkout-b", [("app", "checkout"), ("tier", "api")], .None),
+        wlt_make_obj("v1", "Pod", .Some("payments"), "checkout-a", [("app", "checkout"), ("tier", "api")], .None),
+        wlt_make_obj("v1", "Pod", .Some("payments"), "checkout-worker", [("app", "checkout"), ("tier", "worker")], .None),
+        wlt_make_obj("v1", "Pod", .Some("default"), "checkout-other-ns", [("app", "checkout"), ("tier", "api")], .None),
+    ]
+
+    let deploy = wlt_make_obj(
+        "apps/v1",
+        "Deployment",
+        .Some("payments"),
+        "checkout",
+        [],
+        .Some("{\"selector\":{\"matchLabels\":{\"app\":\"checkout\",\"tier\":\"api\"}}}"),
+    )
+    let deploy_pods = resolve_workload_pods(deploy, pods)
+    assert deploy_pods == [("payments", "checkout-a"), ("payments", "checkout-b")]
+
+    let svc = wlt_make_obj(
+        "v1",
+        "Service",
+        .Some("payments"),
+        "checkout-svc",
+        [],
+        .Some("{\"selector\":{\"app\":\"checkout\"}}"),
+    )
+    let svc_pods = resolve_workload_pods(svc, pods)
+    assert svc_pods == [
+        ("payments", "checkout-a"),
+        ("payments", "checkout-b"),
+        ("payments", "checkout-worker"),
+    ]
+
+    let single = resolve_workload_pods(pods[0], pods)
+    assert single == [("payments", "checkout-b")]
+}
+
+test "merge_pod_log_streams aligns prefixes, truncates long names, and sorts by RFC3339 timestamps" {
+    let streams: Vec<(str, Vec<str>)> = [
+        (
+            "api-1",
+            [
+                "2026-12-23T13:40:02Z request complete",
+                "2026-12-23T13:40:01.100Z request start",
+            ],
+        ),
+        (
+            "worker-99",
+            [
+                "2026-12-23T13:40:01.500Z job dequeued",
+                "2026-12-23T13:40:03Z job done",
+            ],
+        ),
+    ]
+    let merged = merge_pod_log_streams(streams)
+    assert merged.len() == 4
+    assert merged[0] == "[api-1]     2026-12-23T13:40:01.100Z request start"
+    assert merged[1] == "[worker-99] 2026-12-23T13:40:01.500Z job dequeued"
+    assert merged[2] == "[api-1]     2026-12-23T13:40:02Z request complete"
+    assert merged[3] == "[worker-99] 2026-12-23T13:40:03Z job done"
+
+    // Non-timestamped lines interleave cleanly and truncate very long pod names to 24 chars
+    let long_pod = "very-long-kubernetes-deployment-name-7f9b8c-x2k9p"
+    let plain_streams: Vec<(str, Vec<str>)> = [
+        (long_pod, ["line-a1", "line-a2"]),
+        ("short", ["line-b1"]),
+    ]
+    let plain_merged = merge_pod_log_streams(plain_streams)
+    assert plain_merged.len() == 3
+    assert plain_merged[0].starts_with("[oyment-name-7f9b8c-x2k9p] line-a1")
+    assert plain_merged[1].ends_with("line-b1")
+    assert plain_merged[2].starts_with("[oyment-name-7f9b8c-x2k9p] line-a2")
+}
+
+test "format_json_log_line pretty-prints structured JSON, preserves pod prefix, and passes non-JSON through" {
+    let raw = "{\"level\":\"error\",\"ts\":\"2026-12-23T13:40:01Z\",\"msg\":\"connection refused\",\"host\":\"db-0\",\"retries\":3}"
+    assert format_json_log_line(raw) == "[ERROR] 13:40:01 connection refused host=db-0 retries=3"
+
+    let prefixed = "[api-1]   {\"severity\":\"info\",\"timestamp\":\"2026-12-23T13:40:05.250Z\",\"message\":\"served\",\"status\":200,\"ok\":true,\"nested\":{\"skip\":1}}"
+    assert format_json_log_line(prefixed) == "[api-1]   [INFO] 13:40:05 served status=200 ok=true nested={\"skip\":1}"
+
+    // Optional RFC3339 timestamp between [pod-name] and JSON object
+    let ts_prefixed = "[api-1]   2026-12-23T13:40:05.250Z {\"level\":\"info\",\"msg\":\"ready\",\"items\":[1,2],\"empty\":null}"
+    assert format_json_log_line(ts_prefixed) == "[api-1]   2026-12-23T13:40:05.250Z [INFO] ready items=[1,2] empty=null"
+
+    // Multiline and embedded quotes in JSON string values are sanitized/escaped
+    let quoted_kv = "{\"level\":\"warn\",\"msg\":\"bad\\ninput\",\"detail\":\"a \\\"b\\\"\\r\\nc\"}"
+    assert format_json_log_line(quoted_kv) == "[WARN] bad input detail=\"a \\\"b\\\" c\""
+
+    // UTF-8 multi-byte chars near timestamp slice boundary do not panic
+    let utf8_ts = "{\"level\":\"info\",\"ts\":\"2026-12-23T12:34:5🔥\",\"msg\":\"safe\"}"
+    assert format_json_log_line(utf8_ts) == "[INFO] 2026-12-23T12:34:5🔥 safe"
+
+    let with_err = "{\"lvl\":\"warn\",\"time\":\"2026-12-23T13:40:09Z\",\"msg\":\"retrying\",\"err\":\"timeout\"}"
+    assert format_json_log_line(with_err) == "[WARN] 13:40:09 retrying err=timeout"
+
+    let plain = "2026-12-23T13:40:01Z INFO plain log line"
+    assert format_json_log_line(plain) == plain
+
+    let prefixed_plain = "[api-1] plain text line"
+    assert format_json_log_line(prefixed_plain) == prefixed_plain
+
+    let broken = "[api-1] {\"level\":\"error\", broken"
+    assert format_json_log_line(broken) == broken
+}
+
+test "resolve_workload_pods supports matchExpressions In, NotIn, Exists, DoesNotExist with matchLabels" {
+    let pods: Vec<kube.DynamicObject> = [
+        wlt_make_obj("v1", "Pod", .Some("prod"), "api-a", [("app", "api"), ("env", "prod"), ("canary", "false")], .None),
+        wlt_make_obj("v1", "Pod", .Some("prod"), "api-b", [("app", "api"), ("env", "staging")], .None),
+        wlt_make_obj("v1", "Pod", .Some("prod"), "api-c", [("app", "api"), ("env", "prod"), ("debug", "true")], .None),
+        wlt_make_obj("v1", "Pod", .Some("prod"), "worker-a", [("app", "worker"), ("env", "prod")], .None),
+    ]
+
+    let deploy = wlt_make_obj(
+        "apps/v1",
+        "Deployment",
+        .Some("prod"),
+        "api",
+        [],
+        .Some("{\"selector\":{\"matchLabels\":{\"app\":\"api\"},\"matchExpressions\":[{\"key\":\"env\",\"operator\":\"In\",\"values\":[\"prod\",\"canary\"]},{\"key\":\"canary\",\"operator\":\"NotIn\",\"values\":[\"true\"]},{\"key\":\"app\",\"operator\":\"Exists\"},{\"key\":\"debug\",\"operator\":\"DoesNotExist\"}]}}"),
+    )
+    let matched = resolve_workload_pods(deploy, pods)
+    assert matched == [("prod", "api-a")]
+
+    // Expressions-only selector (no matchLabels)
+    let expr_only = wlt_make_obj(
+        "apps/v1",
+        "StatefulSet",
+        .Some("prod"),
+        "prod-only",
+        [],
+        .Some("{\"selector\":{\"matchExpressions\":[{\"key\":\"env\",\"operator\":\"In\",\"values\":[\"prod\"]},{\"key\":\"debug\",\"operator\":\"DoesNotExist\"}]}}"),
+    )
+    assert resolve_workload_pods(expr_only, pods) == [("prod", "api-a"), ("prod", "worker-a")]
+}

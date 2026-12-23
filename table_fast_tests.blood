@@ -1,0 +1,138 @@
+namespace bloody_k8s
+
+priv fn sample_pods_ar() -> kube.ApiResource {
+    kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced)
+}
+
+test "parse_table_fast_cursor parses valid Kubernetes Table payload" {
+    let body = """
+{
+  "kind": "Table",
+  "apiVersion": "meta.k8s.io/v1",
+  "columnDefinitions": [
+    {"name": "Name", "type": "string", "priority": 0},
+    {"name": "Ready", "type": "string", "priority": 0},
+    {"name": "Status", "type": "string", "priority": 0},
+    {"name": "Restarts", "type": "integer", "priority": 0},
+    {"name": "Age", "type": "string", "priority": 0}
+  ],
+  "rows": [
+    {
+      "cells": ["api-0", "4/4", "Running", 0, "12m"],
+      "object": {
+        "metadata": {
+          "name": "api-0",
+          "namespace": "prod",
+          "uid": "u-1",
+          "creationTimestamp": "2026-01-01T00:00:00Z"
+        }
+      }
+    },
+    {
+      "cells": ["worker-1", "0/3", "CrashLoopBackOff", 5, "2m"],
+      "object": {
+        "metadata": {
+          "name": "worker-1",
+          "namespace": "prod",
+          "uid": "u-2",
+          "creationTimestamp": "2026-01-01T00:10:00Z"
+        }
+      }
+    }
+  ]
+}
+"""
+    let bytes = std.bytes.of_str(body)
+    let res_opt = parse_table_fast_cursor(bytes.view_of(), sample_pods_ar(), true)
+    let .Some(res) = res_opt else {
+        assert false
+        return
+    }
+    assert res.col_titles == ["NAMESPACE", "NAME", "READY", "STATUS", "RESTARTS", "AGE"]
+    assert res.rows.len() == 2u64
+    assert res.objects.len() == 2u64
+
+    assert res.rows[0].name == "api-0"
+    assert res.rows[0].r#namespace == "prod"
+    assert res.rows[0].uid == "u-1"
+    assert res.rows[0].cells == ["prod", "api-0", "4/4", "Running", "0", "12m"]
+    assert res.rows[0].tones[2] == CellTone.Ok
+
+    assert res.rows[1].name == "worker-1"
+    assert res.rows[1].cells == ["prod", "worker-1", "0/3", "CrashLoopBackOff", "5", "2m"]
+    assert res.rows[1].tones[2] == CellTone.Danger
+    assert res.rows[1].tones[4] == CellTone.Warn
+}
+
+test "parse_table_fast_cursor handles empty rows array" {
+    let body = """
+{
+  "kind": "Table",
+  "columnDefinitions": [
+    {"name": "Name", "priority": 0},
+    {"name": "Status", "priority": 0}
+  ],
+  "rows": []
+}
+"""
+    let bytes = std.bytes.of_str(body)
+    let res_opt = parse_table_fast_cursor(bytes.view_of(), sample_pods_ar(), false)
+    let .Some(res) = res_opt else {
+        assert false
+        return
+    }
+    assert res.col_titles == ["NAME", "STATUS"]
+    assert res.rows.is_empty()
+    assert res.objects.is_empty()
+}
+
+test "parse_table_fast_cursor returns None on truncated or malformed JSON" {
+    let ar = sample_pods_ar()
+
+    // Truncated mid-rows after first valid row must NOT return partial table
+    let trunc_mid_rows = """
+{
+  "kind": "Table",
+  "columnDefinitions": [
+    {"name": "Name", "priority": 0},
+    {"name": "Ready", "priority": 0}
+  ],
+  "rows": [
+    {"cells": ["pod-1", "1/1"]},
+    {"cells": ["pod-2", "1/
+"""
+    assert parse_table_fast_cursor(std.bytes.of_str(trunc_mid_rows).view_of(), ar, false).is_none()
+
+    // Truncated mid-columnDefinitions
+    let trunc_cols = """
+{
+  "kind": "Table",
+  "columnDefinitions": [
+    {"name": "Name", "priority": 0},
+    {"name": "Sta
+"""
+    assert parse_table_fast_cursor(std.bytes.of_str(trunc_cols).view_of(), ar, false).is_none()
+
+    // Truncated mid-object metadata
+    let trunc_meta = """
+{
+  "kind": "Table",
+  "columnDefinitions": [{"name": "Name", "priority": 0}],
+  "rows": [
+    {"cells": ["pod-1"], "object": {"metadata": {"name": "pod-1", "uid":
+"""
+    assert parse_table_fast_cursor(std.bytes.of_str(trunc_meta).view_of(), ar, false).is_none()
+
+    // Completely malformed JSON
+    assert parse_table_fast_cursor(std.bytes.of_str("{garbage").view_of(), ar, false).is_none()
+}
+
+test "col_tone_for handles READY fractions accurately" {
+    assert col_tone_for("ready", "0/0") == CellTone.Quiet
+    assert col_tone_for("ready", "4/4") == CellTone.Ok
+    assert col_tone_for("ready", "10/10") == CellTone.Ok
+    assert col_tone_for("ready", "0/3") == CellTone.Danger
+    assert col_tone_for("ready", "1/3") == CellTone.Warn
+    assert col_tone_for("ready", "True") == CellTone.Ok
+    assert col_tone_for("ready", "False") == CellTone.Danger
+}

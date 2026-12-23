@@ -6,4 +6,6 @@
 *.exp
 *.o
 *.obj
+.DS_Store
 /bloody_k8s
+/bloody-k8s

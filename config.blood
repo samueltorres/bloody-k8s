@@ -1,0 +1,162 @@
+namespace bloody_k8s
+
+/// Persistent user configuration stored at `~/.config/bloody-k8s/config.json`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct AppConfig {
+    pub theme: str = "charm",
+    pub appearance: str = "auto",
+    pub read_only: bool = false,
+    pub default_namespace: Option<str> = .None,
+    pub default_resource: Option<str> = .None,
+    pub custom_colors: Map<str, str> = Map.new(),
+    pub views: Map<str, CustomViewConfig> = Map.new(),
+    pub pins: Vec<ViewPin> = [],
+}
+
+/// Returns the default config file path (`$XDG_CONFIG_HOME/bloody-k8s/config.json` or `~/.config/bloody-k8s/config.json`).
+pub fn default_config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return .Some(std.path.join(std.path.join(xdg, "bloody-k8s"), "config.json"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let cfg_dir = std.path.join(std.path.join(home, ".config"), "bloody-k8s")
+            return .Some(std.path.join(cfg_dir, "config.json"))
+        }
+    }
+    .None
+}
+
+/// Parses a `COLORFGBG` environment variable (e.g. `"0;15"` -> light, `"15;0"` -> dark).
+pub fn parse_colorfgbg_is_light(val: str) -> Option<bool> {
+    let parts = val.split(";")
+    if parts.is_empty() {
+        return .None
+    }
+    let last = parts[parts.len() - 1].trim()
+    let bg_opt: Option<u64> = try std.num.parse_u64(last)
+    let .Some(bg) = bg_opt else { return .None }
+    // ANSI 7 (light gray) and 15 (white) indicate a light terminal background
+    .Some(bg == 7u64 || bg == 15u64)
+}
+
+/// Fast initial system light/dark heuristic before the terminal's live OSC 11 / DEC 2031
+/// `Event.Background` arrives (checks `COLORFGBG`, then macOS `AppleInterfaceStyle`).
+pub fn detect_system_is_light() -> bool needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("COLORFGBG") is .Some(fgbg) {
+        if parse_colorfgbg_is_light(fgbg) is .Some(is_l) {
+            return is_l
+        }
+    }
+    // On macOS, `/usr/bin/defaults read -g AppleInterfaceStyle` exits 0 with "Dark" in dark mode,
+    // and exits 1 when macOS is in Light mode (key not set).
+    let cmd = std.sys.Command {
+        program: "/usr/bin/defaults",
+        args: ["read", "-g", "AppleInterfaceStyle"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 200_000_000u64,
+    }
+    let out_opt: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 1024u64)
+    if out_opt is .Some(out) {
+        if out.spawn.is_none() {
+            if out.status is std.sys.Exit.Code { code: 0u8 } {
+                let txt = std.text.from_utf8_slice(out.stdout.view_of()) ?? ""
+                if ascii_lower(txt).contains("dark") {
+                    return false
+                }
+            } else if out.status is std.sys.Exit.Code { code: 1u8 } {
+                // Exit code 1 means AppleInterfaceStyle is absent (macOS Light mode).
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Wrapper supporting `{"views": { ... }}` in standalone `views.json` files.
+@derive(std.Json, std.Eq, std.Show)
+priv struct ViewsFileWrapper {
+    pub views: Map<str, CustomViewConfig>,
+}
+
+/// Loads custom views from a standalone JSON file (either `{"views": {...}}` or direct `{ "<resource>": {...} }`).
+pub fn load_views_from_path(path: str) -> Map<str, CustomViewConfig> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return Map.new() }
+    if raw.contains("\"views\"") {
+        if (try std.json.decode<ViewsFileWrapper>(raw)) is .Ok(wrap) {
+            return wrap.views
+        }
+    }
+    if (try std.json.decode<Map<str, CustomViewConfig>>(raw)) is .Ok(direct) {
+        return direct
+    }
+    Map.new()
+}
+
+/// Loads `AppConfig` from `path`, falling back to `AppConfig {}` if absent or malformed.
+/// Also loads and merges an optional sibling `views.json` from the same directory.
+pub fn load_config_from_path(path: str) -> AppConfig needs { std.sys.Fs } {
+    let sibling_views: Map<str, CustomViewConfig> = if (try std.path.parent(path)) is .Ok(dir) {
+        load_views_from_path(std.path.join(dir, "views.json"))
+    } else {
+        Map.new()
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else {
+        return AppConfig { views: sibling_views }
+    }
+    let dec_res = try std.json.decode<AppConfig>(raw)
+    match dec_res {
+        .Ok(cfg) => {
+            let (fam, explicit_app) = split_theme_and_appearance(cfg.theme)
+            let eff_app = if explicit_app is .Some(a) {
+                a.id()
+            } else {
+                parse_appearance(cfg.appearance).id()
+            }
+            let merged_views = sibling_views
+            let vkeys = cfg.views.keys_view()
+            for i in 0u64..vkeys.len() {
+                if cfg.views.get_cloned(vkeys[i]) is .Some(vc) {
+                    merged_views.insert(vkeys[i].clone(), vc)
+                }
+            }
+            AppConfig {
+                theme: fam,
+                appearance: eff_app,
+                read_only: cfg.read_only,
+                default_namespace: cfg.default_namespace,
+                default_resource: cfg.default_resource,
+                custom_colors: cfg.custom_colors,
+                views: merged_views,
+                pins: cfg.pins,
+            }
+        },
+        .Err(_) => AppConfig { views: sibling_views },
+    }
+}
+
+/// Persists `AppConfig` as pretty-printed JSON to `path` (creating parent directories as needed).
+pub fn save_config_to_path(path: str, cfg: AppConfig) -> bool needs { std.sys.Fs } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(dir) {
+        let mk_res = try std.sys.Fs.make_dir_all(dir)
+        if mk_res.is_err() {
+            return false
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(cfg, std.json.PrettyOptions { indent: 2 }, mut buf)
+    buf.push_byte(0x0Au8)
+    let txt = buf.to_str() ?? ""
+    if txt.is_empty() {
+        return false
+    }
+    let w_res = try std.sys.write_text(path, txt)
+    w_res.is_ok()
+}

@@ -1,16 +1,502 @@
 namespace bloody_k8s
 
+/// Parsed CLI options for `bloody-k8s`.
+@derive(std.Eq, std.Show)
+pub struct CliOptions {
+    pub demo: bool = false,
+    pub bench: bool = false,
+    pub read_only: bool = false,
+    pub all_namespaces: bool = false,
+    pub show_help: bool = false,
+    pub kubeconfig: Option<str> = .None,
+    pub context: Option<str> = .None,
+    pub r#namespace: Option<str> = .None,
+    pub resource: Option<str> = .None,
+    pub theme: Option<str> = .None,
+    pub appearance: Option<str> = .None,
+    pub config_path: Option<str> = .None,
+    pub views_path: Option<str> = .None,
+    pub error: Option<str> = .None,
+}
+
+/// Parses command-line arguments (`std.os.args()`).
+pub fn parse_cli_args(args: Vec<str>) -> CliOptions {
+    let opts = CliOptions {}
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--demo" {
+            opts.demo = true
+        } else if a == "--bench" {
+            opts.bench = true
+        } else if a == "--readonly" || a == "--read-only" || a == "-R" {
+            opts.read_only = true
+        } else if a == "--help" || a == "-h" {
+            opts.show_help = true
+        } else if a == "--kubeconfig" || a == "-k" {
+            if i + 1 >= args.len() {
+                opts.error = .Some("Missing value for $a")
+                return opts
+            }
+            i += 1
+            opts.kubeconfig = .Some(args[i].clone())
+        } else if a == "--context" || a == "-c" {
+            if i + 1 >= args.len() {
+                opts.error = .Some("Missing value for $a")
+                return opts
+            }
+            i += 1
+            opts.context = .Some(args[i].clone())
+        } else if a == "--namespace" || a == "-n" {
+            if i + 1 >= args.len() {
+                opts.error = .Some("Missing value for $a")
+                return opts
+            }
+            i += 1
+            opts.all_namespaces = false
+            opts.r#namespace = .Some(args[i].clone())
+        } else if a == "--resource" || a == "-r" {
+            if i + 1 >= args.len() {
+                opts.error = .Some("Missing value for $a")
+                return opts
+            }
+            i += 1
+            opts.resource = .Some(args[i].clone())
+        } else if a == "--theme" || a == "-t" {
+            if i + 1 >= args.len() {
+                opts.error = .Some("Missing value for $a")
+                return opts
+            }
+            i += 1
+            opts.theme = .Some(args[i].clone())
+        } else if a == "--appearance" {
+            if i + 1 >= args.len() {
+                opts.error = .Some("Missing value for $a")
+                return opts
+            }
+            i += 1
+            opts.appearance = .Some(args[i].clone())
+        } else if a == "--light" {
+            opts.appearance = .Some("light")
+        } else if a == "--dark" {
+            opts.appearance = .Some("dark")
+        } else if a == "--config" {
+            if i + 1 >= args.len() {
+                opts.error = .Some("Missing value for $a")
+                return opts
+            }
+            i += 1
+            opts.config_path = .Some(args[i].clone())
+        } else if a == "--views" {
+            if i + 1 >= args.len() {
+                opts.error = .Some("Missing value for $a")
+                return opts
+            }
+            i += 1
+            opts.views_path = .Some(args[i].clone())
+        } else if a == "-A" || a == "--all-namespaces" {
+            opts.all_namespaces = true
+            opts.r#namespace = .None
+        } else {
+            opts.error = .Some("Unknown option: $a")
+            return opts
+        }
+        i += 1
+    }
+    opts
+}
+
+pub fn usage_text() -> str {
+    "${banner()}\nsofka-inspired Kubernetes TUI in Blood\n\nUsage:\n  bloody-k8s [OPTIONS]\n\nOptions:\n  --demo                  Run with built-in realistic demo cluster (no k8s cluster required)\n  --readonly, -R          Enforce read-only mode (blocks delete, scale, GitOps mutations)\n  --kubeconfig, -k PATH   Path to kubeconfig file\n  --context, -c NAME      Kubeconfig context to use\n  --namespace, -n NS      Initial namespace (default: all namespaces)\n  -A, --all-namespaces    Start in all-namespaces view\n  --resource, -r KIND     Initial resource (e.g. pods, deploy, svc, no, ev, ks)\n  --theme, -t NAME        Theme family (charm, catppuccin, tokyo-night, rose-pine, kanagawa, dracula, nord, gruvbox, everforest, one-dark, monokai-pro, ayu, solarized, vesper)\n  --appearance MODE       Appearance mode: auto (follow system, default), dark, light (or --light / --dark)\n  --config PATH           Path to config JSON (default: ~/.config/bloody-k8s/config.json)\n  --views PATH            Path to custom views/columns JSON (merged with config)\n  -h, --help              Show this help text\n"
+}
+
 pub fn banner() -> str {
     "bloody-k8s (kube-blood ${kube.VERSION})\n"
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out(banner())
-    0
+priv fn flush_pending_cmds(mut state: AppState, cmd_sink: std.sync.Sink<BackendCmd>) {
+    if state.pending_cmds.is_empty() {
+        return
+    }
+    let cmds = std.mem.take(mut state.pending_cmds)
+    for i in 0u64..cmds.len() {
+        let _ = cmd_sink.send(cmds[i].clone())
+    }
 }
 
-test "links kube-blood and resolves Pod ApiResource" {
-    assert banner().contains("kube-blood")
-    let pod_ar = kube.core.v1.Pod.api_resource()
-    assert pod_ar.url_path(.Some("default")) == "/api/v1/namespaces/default/pods"
+priv fn flush_pending_clipboard(mut state: AppState) needs { std.sys.Process, std.sys.Stdio } {
+    if std.mem.take(mut state.pending_clipboard) is .Some(txt) {
+        if !copy_to_clipboard(txt) {
+            let seq = osc52_sequence(txt)
+            if (try std.sys.Stdio.write_out(seq)) is .Err(_) {}
+        }
+    }
+}
+
+priv fn build_persisted_config(st: AppState, base_cfg: AppConfig, opts: CliOptions) -> AppConfig {
+    let out = st.to_config()
+    if opts.read_only {
+        out.read_only = base_cfg.read_only
+    }
+    if opts.r#namespace.is_some() || opts.all_namespaces {
+        out.default_namespace = base_cfg.default_namespace.clone()
+    }
+    if opts.resource.is_some() {
+        out.default_resource = base_cfg.default_resource.clone()
+    }
+    out
+}
+
+priv fn load_live_client(opts: CliOptions, read_only_override: bool = false) -> Result<(kube.Client, str, Option<Vec<u8>>, Option<kube.Kubeconfig>), str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let eff_ro = opts.read_only || read_only_override
+    let kc_res = if opts.kubeconfig is .Some(p) {
+        try kube.Kubeconfig.from_file(p)
+    } else {
+        try kube.Kubeconfig.load()
+    }
+    match kc_res {
+        .Ok(kc) => {
+            let ctx_name = (opts.context ?? (kc.current_context ?? "default")).clone()
+            let kopts = kube.KubeconfigOptions { context: opts.context.clone() }
+            let cfg_res = try kc.to_config_with_exec(kopts)
+            match cfg_res {
+                .Ok(cfg) => {
+                    let final_cfg = cfg.with_read_only(eff_ro)
+                    .Ok((kube.Client.new(final_cfg), ctx_name, .None, .Some(kc)))
+                },
+                .Err(err) => .Err(format_kube_error(err)),
+            }
+        },
+        .Err(err) => {
+            // Fall back to Config.infer() (e.g. in-cluster ServiceAccount)
+            let inf_res = try kube.Config.infer()
+            match inf_res {
+                .Ok(cfg) => {
+                    let final_cfg = cfg.with_read_only(eff_ro)
+                    .Ok((kube.Client.new(final_cfg), "in-cluster", .None, .None))
+                },
+                .Err(_) => .Err(format_kube_error(err)),
+            }
+        },
+    }
+}
+
+priv fn run_tui_demo(opts: CliOptions, cfg: AppConfig, cfg_path: Option<str>, sys_light: bool, now_secs: i64) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Stdio,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+    }
+{
+    let caps = terminal.caps_from_env()
+    let run_cfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: true,
+        kitty: true,
+        probes: true,
+        tick_ms: 250u64,
+        title: "🩸 bloody-k8s [DEMO]",
+    }
+    let init_mode = if sys_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let rt = tui.Runtime.new<Msg>(120u16, 36u16, init_mode, caps, run_cfg)
+    let base_cfg = cfg.clone()
+    let eff_ro = opts.read_only || cfg.read_only
+    let eff_ns: Option<str> = if opts.all_namespaces {
+        .None
+    } else if opts.r#namespace.is_some() {
+        opts.r#namespace.clone()
+    } else {
+        cfg.default_namespace.clone()
+    }
+    let eff_res = if opts.resource.is_some() { opts.resource.clone() } else { cfg.default_resource.clone() }
+    let state = AppState.new(
+        true,
+        eff_ro,
+        eff_ns,
+        eff_res,
+        "",
+        now_secs,
+    )
+    state.read_only_locked = opts.read_only
+    state.system_is_light = sys_light
+    state.apply_config(cfg)
+    if opts.theme is .Some(t) {
+        let (fam, explicit_app) = split_theme_and_appearance(t)
+        state.theme_name = fam
+        if explicit_app is .Some(a) {
+            state.appearance = a
+        }
+    }
+    if opts.appearance is .Some(a) {
+        state.appearance = parse_appearance(a)
+    }
+    let wch = terminal.WakeChannel.open()
+    let rx_ch = std.sync.Channel.unbounded<Msg>()
+
+    let status = tui.run(
+        mut rt,
+        mut state,
+        run_cfg,
+        wch,
+        rx_ch,
+        { mut st, mut v =>
+            st.spinner_frame += 1
+            draw_app(mut st, mut v)
+        },
+        { mut st, move msg => handle_msg(mut st, move msg) },
+        { mut st, ev, rx =>
+            let act = handle_event(mut st, ev, rx)
+            flush_pending_clipboard(mut st)
+            if st.config_dirty {
+                if cfg_path is .Some(cp) {
+                    let _ = save_config_to_path(cp, build_persisted_config(st, base_cfg, opts))
+                }
+                st.config_dirty = false
+            }
+            act
+        },
+    )
+
+    if state.config_dirty {
+        if cfg_path is .Some(cp) {
+            let _ = save_config_to_path(cp, build_persisted_config(state, base_cfg, opts))
+        }
+    }
+
+    std.sync.Channel.release(move rx_ch)
+    terminal.WakeChannel.close(move wch)
+    if status == 0 { 0u8 } else { 1u8 }
+}
+
+priv fn run_tui_live(
+    opts: CliOptions,
+    cfg: AppConfig,
+    cfg_path: Option<str>,
+    sys_light: bool,
+    client: kube.Client,
+    ctx_name: str,
+    loaded_kc: Option<kube.Kubeconfig>,
+    now_secs: i64,
+) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Stdio,
+        std.tasks.Tasks,
+        CurlSys,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+    }
+{
+    let caps = terminal.caps_from_env()
+    let run_cfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: true,
+        kitty: true,
+        probes: true,
+        tick_ms: 500u64,
+        title: "🩸 bloody-k8s — $ctx_name",
+    }
+    let init_mode = if sys_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let rt = tui.Runtime.new<Msg>(120u16, 36u16, init_mode, caps, run_cfg)
+    let base_cfg = cfg.clone()
+    let eff_ro = opts.read_only || cfg.read_only
+    let eff_ns: Option<str> = if opts.all_namespaces {
+        .None
+    } else if opts.r#namespace.is_some() {
+        opts.r#namespace.clone()
+    } else {
+        cfg.default_namespace.clone()
+    }
+    let eff_res = if opts.resource.is_some() { opts.resource.clone() } else { cfg.default_resource.clone() }
+    let state = AppState.new(
+        false,
+        eff_ro,
+        eff_ns,
+        eff_res,
+        ctx_name,
+        now_secs,
+    )
+    state.read_only_locked = opts.read_only
+    state.system_is_light = sys_light
+    state.apply_config(cfg)
+    if opts.theme is .Some(t) {
+        let (fam, explicit_app) = split_theme_and_appearance(t)
+        state.theme_name = fam
+        if explicit_app is .Some(a) {
+            state.appearance = a
+        }
+    }
+    if opts.appearance is .Some(a) {
+        state.appearance = parse_appearance(a)
+    }
+
+    // Stale-while-revalidate: hydrate Frame 1 immediately from local disk snapshot (<1ms!)
+    // while live HTTP/2 refresh runs silently in the background.
+    let snap_path = snapshot_path_for_context(ctx_name)
+    if snap_path is .Some(sp) {
+        if load_snapshot_from_path(sp) is .Some(snap) {
+            let _ = hydrate_state_from_snapshot(mut state, snap)
+        }
+    }
+
+    let wch = terminal.WakeChannel.open()
+    let waker = wch.waker()
+    let rx_ch = std.sync.Channel.unbounded<Msg>()
+    let ui_sink = rx_ch.sink()
+    let cmd_ch = std.sync.Channel.unbounded<BackendCmd>()
+    let cmd_sink = cmd_ch.sink()
+
+    flush_pending_cmds(mut state, cmd_sink)
+
+    let worker_kc = loaded_kc
+    let worker_ro = eff_ro
+    let worker_client = client
+    let worker_ctx = ctx_name
+
+    let status = 0i32
+    scope {
+        let worker = fork {
+            run_live_worker(
+                worker_client,
+                worker_kc,
+                worker_ctx,
+                worker_ro,
+                cmd_ch,
+                ui_sink,
+                waker,
+            )
+        }
+
+        status = tui.run(
+            mut rt,
+            mut state,
+            run_cfg,
+            wch,
+            rx_ch,
+            { mut st, mut v =>
+                let live_now = std.sys.Clock.wall().ns / 1_000_000_000i64
+                if live_now > st.now_secs {
+                    st.now_secs = live_now
+                }
+                if st.loading {
+                    st.spinner_frame += 1
+                }
+                draw_app(mut st, mut v)
+                flush_pending_cmds(mut st, cmd_sink)
+            },
+            { mut st, move msg =>
+                let act = handle_msg(mut st, move msg)
+                flush_pending_cmds(mut st, cmd_sink)
+                act
+            },
+            { mut st, ev, rx =>
+                let act = handle_event(mut st, ev, rx)
+                flush_pending_clipboard(mut st)
+                if st.config_dirty {
+                    if cfg_path is .Some(cp) {
+                        let _ = save_config_to_path(cp, build_persisted_config(st, base_cfg, opts))
+                    }
+                    st.config_dirty = false
+                }
+                flush_pending_cmds(mut st, cmd_sink)
+                act
+            },
+        )
+
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Sink.release(move cmd_sink)
+        std.tasks.Task.join_ok(move worker)
+    }
+
+    // Persist snapshot for instant <1ms cold-start on next launch (never persists Secrets).
+    if snapshot_path_for_context(state.context_name) is .Some(sp) {
+        if snapshot_from_state(state) is .Some(snap) {
+            save_snapshot_to_path(sp, snap)
+        }
+    }
+
+    // Persist user config if theme or settings changed during the session.
+    if state.config_dirty {
+        if cfg_path is .Some(cp) {
+            let _ = save_config_to_path(cp, build_persisted_config(state, base_cfg, opts))
+        }
+    }
+
+    std.sync.Sink.release(move ui_sink)
+    std.sync.Channel.release(move cmd_ch)
+    std.sync.Channel.release(move rx_ch)
+    terminal.WakeChannel.close(move wch)
+    if status == 0 { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        CurlSys,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+    } {
+        let args = std.os.args()
+        let opts = parse_cli_args(args)
+        if opts.error is .Some(err) {
+            std.sys.Stdio.eprintln("bloody-k8s: $err")
+            std.sys.Stdio.eprintln("Run with --help for usage.")
+            return 2u8
+        }
+        if opts.show_help {
+            if (try std.sys.Stdio.write_out(usage_text())) is .Err(_) {}
+            return 0u8
+        }
+
+        let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+        let cfg_path = if opts.config_path.is_some() { opts.config_path.clone() } else { default_config_path() }
+        let cfg = if cfg_path is .Some(cp) { load_config_from_path(cp) } else { AppConfig {} }
+        if opts.views_path is .Some(vp) {
+            let extra_views = load_views_from_path(vp)
+            let vkeys = extra_views.keys_view()
+            for i in 0u64..vkeys.len() {
+                if extra_views.get_cloned(vkeys[i]) is .Some(vc) {
+                    cfg.views.insert(vkeys[i].clone(), vc)
+                }
+            }
+        }
+        let sys_light = detect_system_is_light()
+
+        if opts.bench {
+            return run_bench(opts)
+        }
+
+        if opts.demo {
+            return run_tui_demo(opts, cfg, cfg_path, sys_light, now_secs)
+        }
+
+        let eff_ro = opts.read_only || cfg.read_only
+        match load_live_client(opts, eff_ro) {
+            .Ok((client, ctx_name, _ca_pem, loaded_kc)) => {
+                run_tui_live(opts, cfg, cfg_path, sys_light, client, ctx_name, loaded_kc, now_secs)
+            },
+            .Err(err_msg) => {
+                std.sys.Stdio.eprintln("bloody-k8s: could not load Kubernetes config ($err_msg)")
+                std.sys.Stdio.eprintln("Tip: run with --demo to explore bloody-k8s with a built-in cluster.")
+                1u8
+            },
+        }
+    }
 }

@@ -1,0 +1,280 @@
+# 🩸 bloody-k8s
+
+**A fast, native Kubernetes TUI written in [Blood](https://github.com/anomalyco/blood) — zero GC, HTTP/2 mTLS, built-in incident diagnostics, cluster triage, and GitOps control.**
+
+[![Blood](https://img.shields.io/badge/language-Blood-d946ef?style=flat-square)](https://github.com/anomalyco/blood)
+[![Kubernetes](https://img.shields.io/badge/kubernetes-v1.24%2B-326ce5?style=flat-square&logo=kubernetes&logoColor=white)](https://kubernetes.io)
+[![Release](https://img.shields.io/badge/release-v0.1.0-10b981?style=flat-square)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square)](LICENSE)
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────────────────┐
+│ 🩸 bloody-k8s  ctx: prod-eu-west  ns: all  pods (14)   v1.31.2  [AUTO:DARK]  [READ-ONLY] │
+├──────────────────────────────────────────────────────────────────────────────────────────┤
+│ NAMESPACE    NAME                        READY   STATUS             RESTARTS  AGE        │
+│ payments     checkout-api-7f8d9c-k2p9x   1/1     ● Running          0         4d         │
+│ payments     ledger-worker-6b54f-m9q2z   0/1     ✖ CrashLoopBackOff 14 (2m)   18m   ◄    │
+│ ingress      envoy-gateway-9c4b2-x7v1n   2/2     ● Running          0         11d        │
+│ flux-system  kustomize-controller-8d2f   1/1     ● Running          1         19d        │
+│ search       indexer-0                   0/1     ▲ Pending          0         6m         │
+├──────────────────────────────────────────────────────────────────────────────────────────┤
+│ : cmd  / filter  X diagnose  ! triage  R relations  l logs  B/D diff  T theme  ? help    │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Why `bloody-k8s`?
+
+- **Zero-GC Native Binary** — Compiled directly to native machine code via Blood + LLVM. Instant startup, crisp frame pacing, and predictable memory usage.
+- **HTTP/2 Multiplexed `libcurl` Transport** — Persistent HTTP/2 keep-alive pool with gzip compression, in-memory PEM mTLS, server-side `Table` streaming, and instant stale-while-revalidate disk-cached startup (`~/.cache/bloody-k8s/<ctx>/`).
+- **Deterministic Incident Diagnostics (`X`)** — One keypress runs structured root-cause analysis on any unhealthy Pod, Workload, or GitOps resource and explains *why* it is failing.
+- **Cluster-Wide Triage (`!`)** — Scans cached resources across namespaces and ranks incidents by health (`Failing` → `Degraded` → `Progressing`) so you can jump straight to the fire.
+- **Multi-Hop Blast-Radius Relations (`R`)** — Interactive dependency tree with live health badges tracing end-to-end paths like `Ingress → Service → Pods → Node` and `GitRepository → Kustomization → Deployment → Pods`.
+- **Safe In-Memory Secret Decoding (`x`)** — Secrets stay masked by default; toggle decoded view strictly in memory with UTF-8/binary safety, plus one-key copy for `ns/name` (`C`) and equivalent `kubectl` commands (`K`).
+- **Multi-Pod Workload Logs (`l`)** — Stream and inspect logs from a single Pod or merged across all matching pods of a `Deployment`, `StatefulSet`, `DaemonSet`, `ReplicaSet`, or `Service` — with container cycling (`c`), previous crash logs (`p`), JSON pretty-printing (`J`), follow (`s`), and level filters (`e`/`w`/`a`).
+- **Rollout Control & Revision History (`o` / `O`)** — Trigger rolling restarts on Deployments/StatefulSets/DaemonSets and inspect Deployment `ReplicaSet` revision history with image tags and active markers.
+- **Snapshot Time-Travel Diff (`B` / `D`)** — Bookmark the current table state before a deploy, then diff live state against your baseline with cell-level `before → after` changes.
+- **Custom Views & Columns** — Define JSON Pointer (RFC 6901), dot-path, or condition columns in `views.json` or interactively via `:col`.
+- **GitOps & Helm Native** — First-class Flux CD (`*.toolkit.fluxcd.io`) and Argo CD (`argoproj.io`) actions (reconcile, reconcile with source, suspend/resume) plus native Helm v3 release inspection.
+- **14 Built-In Theme Families (28 Palettes)** — Every theme ships with both Dark and Light variants and follows your OS/terminal background automatically.
+
+---
+
+## Quick Start
+
+### Try it instantly (no cluster required)
+
+`bloody-k8s` ships with a realistic built-in demo cluster complete with failing pods, Flux/Argo GitOps resources, secrets, events, and rollout history:
+
+```bash
+blood build
+./bloody_k8s --demo
+```
+
+### Connect to a live cluster
+
+```bash
+# Use current kubeconfig context (all namespaces)
+./bloody_k8s
+
+# Open production context in read-only mode, starting on Deployments
+./bloody_k8s --context prod-eu-west --namespace payments --resource deploy --readonly
+
+# Benchmark kubeconfig, API roundtrip, JSON decode, projection & paint latency
+./bloody_k8s --bench
+```
+
+### CLI Flags
+
+| Flag | Short | Description |
+| --- | --- | --- |
+| `--demo` | | Run with built-in realistic demo cluster (no Kubernetes cluster required) |
+| `--bench` | | Run repeatable live-cluster + UI hot-path latency benchmark |
+| `--readonly`, `--read-only` | `-R` | Enforce read-only mode (blocks delete, scale, rollout restart, GitOps mutations) |
+| `--kubeconfig <PATH>` | `-k` | Path to kubeconfig file |
+| `--context <NAME>` | `-c` | Kubeconfig context to use |
+| `--namespace <NS>` | `-n` | Initial namespace (default: all namespaces) |
+| `--all-namespaces` | `-A` | Start in all-namespaces view |
+| `--resource <KIND>` | `-r` | Initial resource (e.g. `pods`, `deploy`, `svc`, `no`, `ev`, `ks`) |
+| `--theme <NAME>` | `-t` | Theme family (see [Themes](#themes--custom-views)) |
+| `--appearance <MODE>` | | Appearance mode: `auto` (default), `dark`, or `light` (also `--light` / `--dark`) |
+| `--config <PATH>` | | Path to config JSON (default: `~/.config/bloody-k8s/config.json`) |
+| `--views <PATH>` | | Path to custom views/columns JSON (merged with config) |
+| `--help` | `-h` | Show CLI help text |
+
+---
+
+## Keybindings & Command Palette
+
+### Global & Navigation
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move selection down / up |
+| `g` / `G` | Jump to top / bottom of table |
+| `H` / `M` / `L` | Jump to top / middle / bottom of viewport |
+| `Ctrl+D` / `Ctrl+U` | Scroll half-page down / up |
+| `Ctrl+F` / `Ctrl+B` | Scroll full page down / up |
+| `:` | Open fuzzy command palette (`Ctrl+J/K/N/P` move, `Ctrl+W` word, `Ctrl+U` clear) |
+| `/` | Live filter (`Esc` or `Ctrl+[` clears) |
+| `n` / `0` | Namespace picker / All namespaces |
+| `c` | Switch Kubernetes context |
+| `Ctrl+O` / `Backspace` | Jump back in navigation history |
+| `Ctrl+I` / `>` | Jump forward in navigation history |
+| `1`–`9` | Jump to saved view pin |
+| `T` | Theme & Auto/Light/Dark picker (`Tab` cycles appearance mode) |
+| `r` | Refresh current view |
+| `?` | Toggle keybindings help overlay |
+| `q` / `Ctrl+C` | Quit |
+
+### Resource Actions & Inspection
+
+| Key | Action |
+| --- | --- |
+| `y` / `Enter` | View YAML manifest |
+| `d` | Describe resource |
+| `l` | Pod or multi-pod Workload logs |
+| `x` | Toggle in-memory base64 decode (on `Secret` YAML/Describe) |
+| `X` | Deterministic Incident Diagnostics (root-cause analysis) |
+| `!` | Cluster-wide Incident Triage (`Enter` diagnoses, `t` jumps to table) |
+| `R` | Multi-hop Resource Relations graph (`Enter` jumps to target) |
+| `o` / `O` | Rollout restart (Deploy/Sts/Ds) / Deployment rollout history |
+| `B` / `D` | Bookmark baseline snapshot / Open snapshot time-travel diff |
+| `C` / `K` | Copy `ns/name` reference / Copy equivalent `kubectl` command |
+| `s` / `S` | Cycle sort column / Flip sort direction |
+| `w` | Toggle wide columns |
+| `Space` / `v` | Toggle bulk row mark / Clear marks |
+| `+` / `-` | Scale Deployment / StatefulSet / ReplicaSet |
+| `Ctrl+X` / `Del` | Delete selected resource(s) (with confirmation) |
+| `t` | Suspend / resume Flux or Argo GitOps resource |
+| `a` / `A` | Reconcile GitOps resource / Reconcile with source |
+
+### Logs View
+
+| Key | Action |
+| --- | --- |
+| `s` | Toggle live follow |
+| `c` | Cycle container (including `initContainers`) |
+| `p` | Toggle `--previous` terminated container logs |
+| `J` | Toggle structured JSON log pretty-printing |
+| `/` | Filter log lines |
+| `f` | Switch filter mode |
+| `n` / `N` | Next / previous search match |
+| `e` / `w` / `a` | Filter by level: errors / warnings / all |
+
+### Command Palette (`:`)
+
+Type `:` followed by any Kubernetes resource name, short name, or CRD (e.g. `:pods`, `:deploy`, `:svc`, `:no`, `:ev`, `:ks`, `:hr`, `:app`), or any built-in command:
+
+| Command | Description |
+| --- | --- |
+| `:ctx` / `:ns` / `:all` | Open context picker / namespace picker / switch to all namespaces |
+| `:triage` (`:incidents`, `:inc`) | Open cluster-wide incident triage |
+| `:rel` (`:relations`) | Open multi-hop resource relations graph |
+| `:restart` / `:rollout` | Trigger rollout restart / open Deployment revision history |
+| `:bookmark [label]` / `:diff` | Capture baseline snapshot / open snapshot time-travel diff |
+| `:pin [name]` / `:unpin <slot\|name>` / `:pins` | Save, remove, or list `1`–`9` view pins |
+| `:reconcile` (`:rec`) / `:reconcile-source` (`:recs`) | Trigger Flux/Argo reconciliation (optionally with source) |
+| `:wide` | Toggle wide columns |
+| `:col add NAME PATH [type]` | Add a custom column to the active resource view |
+| `:theme [name]` | Open theme picker or switch directly (e.g. `:theme catppuccin`) |
+| `:light` / `:dark` / `:auto` | Switch appearance mode (or `:appearance <mode>`) |
+| `:readonly` (`:ro`) | Toggle read-only guardrail |
+
+---
+
+## Themes & Custom Views
+
+### Built-in Theme Families
+
+All **14** theme families include hand-tuned **Dark** and **Light** palettes (28 palettes total) and persist automatically to `~/.config/bloody-k8s/config.json`:
+
+`charm` · `catppuccin` · `tokyo-night` · `rose-pine` · `kanagawa` · `dracula` · `nord` · `gruvbox` · `everforest` · `one-dark` · `monokai-pro` · `ayu` · `solarized` · `vesper`
+
+In `auto` mode (the default), `bloody-k8s` detects your terminal/OS appearance via live OSC 11 / DEC 2031 background events, `COLORFGBG`, and macOS `AppleInterfaceStyle`.
+
+### Configuration (`~/.config/bloody-k8s/config.json`)
+
+```json
+{
+  "theme": "tokyo-night",
+  "appearance": "auto",
+  "read_only": false,
+  "default_namespace": "payments",
+  "default_resource": "pods",
+  "pins": [
+    { "name": "prod-pods", "resource": "pods", "namespace": "payments", "filter": "" }
+  ]
+}
+```
+
+### Custom Views (`~/.config/bloody-k8s/views.json`)
+
+Custom views support RFC 6901 JSON Pointer paths (`/status/notAfter`), dot-separated paths (`.spec.nodeName`), condition extraction (`type: "condition"`), formatters (`image-tag`, `cpu`, `memory`), typed sorting (`text`, `number`, `quantity`, `time`, `condition`, `status`), and wide-only columns. Sibling `views.json` is automatically merged with `config.json`, or pass `--views <PATH>`.
+
+```json
+{
+  "views": {
+    "v1/pods": {
+      "sort": "NAME:asc",
+      "replace": false,
+      "columns": [
+        {
+          "name": "IMAGE",
+          "path": "/spec/containers/0/image",
+          "type": "text",
+          "format": "image-tag"
+        },
+        {
+          "name": "NODE",
+          "path": ".spec.nodeName",
+          "type": "text",
+          "wide": true
+        }
+      ]
+    },
+    "cert-manager.io/v1/certificates": {
+      "sort": "EXPIRES:asc",
+      "columns": [
+        { "name": "READY", "path": "Ready", "type": "condition" },
+        { "name": "EXPIRES", "path": "/status/notAfter", "type": "time" }
+      ]
+    }
+  }
+}
+```
+
+---
+
+## Security & Read-Only Safety
+
+- **Read-Only Guardrail** — Start with `--readonly` (`-R`) or toggle `:readonly` at runtime to block every mutating action (`delete`, `scale`, `rollout restart`, GitOps `suspend` / `reconcile`).
+- **In-Memory-Only Secret Decoding** — `Secret` values remain base64-encoded/masked by default. Pressing `x` decodes values strictly in memory with a prominent `DECODED (in-memory)` indicator and binary-safe rendering (`<binary N bytes>`).
+- **Disk Cache Secret Exclusion** — Local cold-start snapshots under `~/.cache/bloody-k8s/<ctx>/` explicitly exclude `Secret` objects and Helm storage/releases; sensitive payloads are never written to disk.
+- **In-Memory mTLS PEM Blobs** — Client certificates, private keys, and CA bundles from kubeconfig are passed directly to `libcurl` via in-memory PEM blobs — no temporary credential files are created on disk.
+
+---
+
+## Building from Source
+
+### Prerequisites
+
+- **[Blood toolchain](https://github.com/anomalyco/blood)**:
+  ```bash
+  curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+  export PATH="$HOME/.blood/bin:$PATH"
+  ```
+- **Clang 16+**
+- **`libcurl` development headers**:
+  - **macOS (`arm64`)**: Included with Xcode Command Line Tools (`xcode-select --install`).
+  - **Linux (`x86_64` / `arm64`, Ubuntu/Debian)**:
+    ```bash
+    sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev clang
+    ```
+
+### Build, Test & Benchmark
+
+```bash
+# Type-check & lint
+blood check
+blood lint
+
+# Run unit & TUI integration test suite
+blood test
+
+# Build native binary (outputs ./bloody_k8s)
+blood build
+
+# Run in demo mode
+./bloody_k8s --demo
+
+# Run live-cluster + UI hot-path latency benchmark
+./bloody_k8s --bench
+```
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

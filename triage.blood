@@ -1,0 +1,202 @@
+namespace bloody_k8s
+
+/// One unhealthy or warning-bearing Kubernetes resource surfaced in the cluster triage view.
+@derive(std.Eq, std.Show)
+pub struct TriageItem {
+    pub kind: str,
+    pub plural: str,
+    pub r#namespace: str,
+    pub name: str,
+    pub health: Health,
+    pub severity_score: u64,
+    pub headline: str,
+    pub finding_count: u64,
+    pub warning_event_count: u64,
+}
+
+/// Aggregated cluster-wide triage summary sorted by urgency.
+@derive(std.Eq, std.Show)
+pub struct TriageReport {
+    pub items: Vec<TriageItem>,
+    pub failing_count: u64,
+    pub degraded_count: u64,
+    pub progressing_count: u64,
+    pub healthy_count: u64,
+    pub total_scanned: u64,
+}
+
+/// Returns a concise status badge for a resource health classification.
+pub fn triage_health_badge(h: Health) -> str {
+    match h {
+        Health.Failing => "✖ FAIL",
+        Health.Degraded => "▲ DEGR",
+        Health.Progressing => "◐ PROG",
+        Health.Healthy => "● OK",
+    }
+}
+
+priv fn is_skipped_triage_plural(plural: str) -> bool {
+    let p = ascii_lower(plural)
+    p == "events" || p == "secrets" || p == "configmaps" || p == "namespaces"
+}
+
+priv fn resolve_triage_kind(
+    catalog: Vec<ResourceKind>,
+    plural: str,
+    obj: kube.DynamicObject,
+) -> ResourceKind {
+    if resolve_resource(catalog, plural) is .Some(rk) {
+        return rk
+    }
+    let kind_name = if obj.types is .Some(tm) {
+        tm.kind.clone()
+    } else {
+        plural.clone()
+    }
+    let api_group = ""
+    let api_version = "v1"
+    if obj.types is .Some(tm) {
+        if !tm.api_version.is_empty() {
+            let parts = tm.api_version.split("/")
+            if parts.len() == 2u64 {
+                api_group = parts[0].clone()
+                api_version = parts[1].clone()
+            } else {
+                api_version = tm.api_version.clone()
+            }
+        }
+    }
+    let scope = if obj.metadata.r#namespace.is_some() {
+        kube.Scope.Namespaced
+    } else {
+        kube.Scope.Cluster
+    }
+    ResourceKind {
+        api_resource: kube.ApiResource.new(api_group, api_version, kind_name, plural, scope),
+        singular: plural.clone(),
+        short_names: [],
+        category: "crd",
+        is_crd: true,
+    }
+}
+
+priv fn compute_severity_score(report: IncidentReport) -> u64 {
+    let base: u64 = match report.health {
+        Health.Failing => 1000u64,
+        Health.Degraded => 500u64,
+        Health.Progressing => 100u64,
+        Health.Healthy => 0u64,
+    }
+    let crit_findings: u64 = 0
+    let warn_findings: u64 = 0
+    for i in 0u64..report.findings.len() {
+        let sev = report.findings[i].severity
+        if sev == Severity.Critical {
+            crit_findings += 1
+        } else if sev == Severity.Warning {
+            warn_findings += 1
+        }
+    }
+    let ev_n = report.warning_events.len()
+    let ev_pts = if ev_n > 20u64 { 100u64 } else { ev_n * 5u64 }
+    base + 50u64 * crit_findings + 15u64 * warn_findings + ev_pts
+}
+
+/// Scans cached objects across all non-excluded resource plurals, runs deterministic
+/// incident diagnostics on each object, and returns a deduplicated, urgency-ranked report.
+pub fn build_triage_report(
+    catalog: Vec<ResourceKind>,
+    objects_by_plural: Map<str, Vec<kube.DynamicObject>>,
+    events: Vec<kube.DynamicObject>,
+    active_namespace: Option<str>,
+    now_secs: i64,
+) -> TriageReport {
+    let _ = now_secs
+    let items: Vec<TriageItem> = []
+    let seen: Set<str> = Set.new()
+    let failing_count: u64 = 0
+    let degraded_count: u64 = 0
+    let progressing_count: u64 = 0
+    let healthy_count: u64 = 0
+    let total_scanned: u64 = 0
+
+    let event_index = index_events_by_target(events)
+
+    let keys = objects_by_plural.keys_view()
+    for k_idx in 0u64..keys.len() {
+        let plural = keys[k_idx].clone()
+        if is_skipped_triage_plural(plural) {
+            continue
+        }
+        let .Some(objs) = objects_by_plural.get_cloned(plural) else { continue }
+        for o_idx in 0u64..objs.len() {
+            let obj = objs[o_idx]
+            let ns = (obj.metadata.r#namespace ?? "").clone()
+            let name = (obj.metadata.name ?? "<unnamed>").clone()
+
+            if active_namespace is .Some(filter_ns) {
+                if !filter_ns.is_empty() && !ns.is_empty() && ns != filter_ns {
+                    continue
+                }
+            }
+
+            let dedup_key = "$plural|$ns|$name"
+            if seen.contains(dedup_key) {
+                continue
+            }
+            let _ = seen.insert(move dedup_key)
+
+            let rk = resolve_triage_kind(catalog, plural, obj)
+            let related = lookup_indexed_events(event_index, rk.api_resource.kind, ns, name)
+            let rep = diagnose_object_with_related(obj, rk, related)
+            total_scanned += 1
+
+            match rep.health {
+                Health.Failing => { failing_count += 1 },
+                Health.Degraded => { degraded_count += 1 },
+                Health.Progressing => { progressing_count += 1 },
+                Health.Healthy => { healthy_count += 1 },
+            }
+
+            if rep.health != Health.Healthy || !rep.warning_events.is_empty() {
+                let score = compute_severity_score(rep)
+                items.push(TriageItem {
+                    kind: rep.target_kind.clone(),
+                    plural: plural.clone(),
+                    r#namespace: rep.target_namespace.clone(),
+                    name: rep.target_name.clone(),
+                    health: rep.health,
+                    severity_score: score,
+                    headline: rep.headline.clone(),
+                    finding_count: rep.findings.len(),
+                    warning_event_count: rep.warning_events.len(),
+                })
+            }
+        }
+    }
+
+    items.sort_by { a, b =>
+        if a.severity_score > b.severity_score {
+            Ordering.Less
+        } else if a.severity_score < b.severity_score {
+            Ordering.Greater
+        } else {
+            match a.kind.cmp(b.kind) {
+                Ordering.Equal => match a.r#namespace.cmp(b.r#namespace) {
+                    Ordering.Equal => a.name.cmp(b.name),
+                    other => other,
+                },
+                other => other,
+            }
+        }
+    }
+
+    TriageReport {
+        items,
+        failing_count,
+        degraded_count,
+        progressing_count,
+        healthy_count,
+        total_scanned,
+    }
+}

@@ -1,0 +1,1567 @@
+namespace bloody_k8s
+
+priv fn tone_color(th: tui.Theme, tone: CellTone) -> (tui.Color, u16) {
+    match tone {
+        CellTone.Normal => (th.text.foreground, th.text.attributes),
+        CellTone.Quiet => (th.quiet.foreground, th.quiet.attributes),
+        CellTone.Accent => (th.accent.foreground, th.accent.attributes),
+        CellTone.Ok => (th.ok.foreground, th.ok.attributes),
+        CellTone.Warn => (th.warn.foreground, th.warn.attributes),
+        CellTone.Danger => (th.danger.foreground, th.danger.attributes),
+    }
+}
+
+priv fn draw_charm_header(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let ns_label = s.active_namespace ?? "all"
+
+    v.row_keyed("hdr", width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1), gap: 1, align: .Center) { v =>
+        // Signature Charm violet brand pill
+        v.badge(" 🩸 bloody-k8s ", .{
+            foreground: pal.brand_fg,
+            background: pal.brand_bg,
+            bold: true,
+        })
+
+        // Context & namespace pills
+        v.badge(" ◈ ${s.context_name} ", .{
+            foreground: th.text.foreground,
+            background: pal.pill_bg,
+        })
+        v.badge(" ns:$ns_label ", .{
+            foreground: pal.lavender,
+            background: pal.pill_bg,
+            bold: true,
+        })
+
+        if s.read_only {
+            v.badge(" [READ-ONLY] ", .{
+                foreground: pal.amber,
+                background: pal.pill_bg,
+                bold: true,
+            })
+        }
+        if s.demo_mode {
+            v.badge(" [DEMO] ", .{
+                foreground: pal.pink,
+                background: pal.pill_bg,
+                bold: true,
+            })
+        }
+        if s.wide_mode {
+            v.badge(" [WIDE] ", .{
+                foreground: pal.mint,
+                background: pal.pill_bg,
+                bold: true,
+            })
+        }
+        if s.nav_history.can_go_back() || s.nav_history.can_go_forward() {
+            let base_crumb = s.nav_history.breadcrumb_label(s.active_kind.api_resource.plural)
+            let crumb = if s.nav_history.can_go_forward() { "$base_crumb › …" } else { base_crumb }
+            v.badge(" $crumb ", .{
+                foreground: pal.sky,
+                background: pal.pill_bg,
+            })
+        }
+
+        v.spacer(.Fill, .fixed(1))
+
+        if s.loading {
+            v.text("${tui.kit.spinner_glyph(s.spinner_frame)}", foreground: pal.pink, bold: true)
+        }
+        if s.last_fetch_ms is .Some(ms) {
+            v.text("${ms}ms", foreground: th.quiet.foreground)
+        }
+        if s.selected_uids.len() > 0 {
+            v.badge(" ★ ${s.selected_uids.len()} marked ", .{
+                foreground: pal.pink,
+                background: pal.pill_bg,
+                bold: true,
+            })
+        }
+        if !s.server_version.is_empty() {
+            v.text("k8s ${s.server_version}", foreground: th.quiet.foreground)
+        }
+        v.badge(" ${s.active_kind.display_name()} · ${s.rows.len()} ", .{
+            foreground: pal.mint,
+            background: pal.pill_bg,
+            bold: true,
+        })
+    }
+}
+
+priv fn draw_charm_tabs(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let active_tab = match s.view_mode {
+        ViewMode.Table => 0u64,
+        ViewMode.Yaml => 1u64,
+        ViewMode.Describe => 2u64,
+        ViewMode.Logs => 3u64,
+        ViewMode.Diagnostics => 4u64,
+        ViewMode.Relations => 5u64,
+        ViewMode.Triage => 6u64,
+        ViewMode.Rollout => 7u64,
+        ViewMode.Diff => 8u64,
+    }
+    let labels: Vec<str> = [
+        "Table",
+        "Manifest (y)",
+        "Describe (d)",
+        "Logs (l)",
+        "Diagnostics (X)",
+        "Relations (R)",
+        "Triage (!)",
+        "Rollout (O)",
+        "Diff (D)",
+    ]
+
+    v.row_keyed("subhdr", width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1), gap: 1, align: .Center) { v =>
+        for i in 0u64..labels.len() {
+            let is_act = i == active_tab
+            v.indexed(i) { v =>
+                if is_act {
+                    v.badge(" ▸ ${labels[i]} ", .{
+                        foreground: pal.pill_active_fg,
+                        background: pal.pill_active_bg,
+                        bold: true,
+                    })
+                } else {
+                    v.text(" ${labels[i]} ", foreground: th.quiet.foreground)
+                }
+            }
+        }
+
+        if !s.filter_query.is_empty() {
+            v.badge(" / ${s.filter_query} ", .{
+                foreground: pal.amber,
+                background: pal.pill_bg,
+                bold: true,
+            })
+        }
+
+        v.spacer(.Fill, .fixed(1))
+
+        if s.view_mode is ViewMode.Table && !s.rows.is_empty() {
+            v.text("${s.table.selected + 1}/${s.rows.len()}", foreground: th.quiet.foreground)
+        }
+    }
+}
+
+priv fn draw_charm_hints(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let hints: Vec<(str, str)> = match s.view_mode {
+        ViewMode.Table => if s.active_kind.is_flux() {
+            [
+                (":", "cmd"),
+                ("/", "filter"),
+                ("a", "reconcile"),
+                ("A", "rec+src"),
+                ("t", "suspend"),
+                ("R", "DAG"),
+                ("X", "diagnose"),
+                ("y", "yaml"),
+                ("d", "describe"),
+                ("?", "help"),
+            ]
+        } else {
+            [
+                (":", "cmd"),
+                ("/", "filter"),
+                ("n", "ns"),
+                ("R", "relations"),
+                ("X", "diagnose"),
+                ("y", "manifest"),
+                ("d", "describe"),
+                ("l", "logs"),
+                ("Space", "mark"),
+                ("?", "help"),
+                ("q", "quit"),
+            ]
+        },
+        ViewMode.Triage => [
+            ("Esc", "back"),
+            ("j/k", "select"),
+            ("Enter", "diagnose"),
+            ("t/Space", "table"),
+            ("r", "refresh"),
+            (":", "cmd"),
+        ],
+        ViewMode.Relations => [
+            ("Esc", "back"),
+            ("j/k", "select"),
+            ("Enter", "jump"),
+            ("X", "diagnose"),
+            ("y", "manifest"),
+            ("d", "describe"),
+            (":", "cmd"),
+        ],
+        ViewMode.Logs => [
+            ("Esc", "back/clear"),
+            ("s", if s.log_follow { "pause" } else { "follow" }),
+            ("c", "container"),
+            ("p", "prev"),
+            ("J", "json"),
+            ("/", "filter"),
+            ("f", "mode"),
+            ("i", "case"),
+            ("n/N", "match"),
+            ("e/w", "level"),
+            ("j/k", "scroll"),
+        ],
+        ViewMode.Rollout => [
+            ("Esc", "back"),
+            ("o", "restart"),
+            ("r", "refresh"),
+            ("C", "copy ref"),
+            ("K", "kubectl"),
+            (":", "cmd"),
+        ],
+        ViewMode.Diff => [
+            ("Esc", "back"),
+            ("j/k", "select"),
+            ("r", "refresh"),
+            ("B", "re-bookmark"),
+            (":", "cmd"),
+        ],
+        ViewMode.Yaml | ViewMode.Describe => if s.is_detail_secret() {
+            [
+                ("Esc", "back/clear"),
+                ("x", if s.secret_decoded { "encode" } else { "decode" }),
+                ("C", "copy ref"),
+                ("K", "kubectl"),
+                ("/", "search"),
+                ("f", "mode"),
+                ("i", "case"),
+                ("n/N", "match"),
+                ("j/k", "scroll"),
+                (":", "cmd"),
+            ]
+        } else {
+            [
+                ("Esc", "back/clear"),
+                ("C", "copy ref"),
+                ("K", "kubectl"),
+                ("/", "search"),
+                ("f", "mode"),
+                ("i", "case"),
+                ("n/N", "match"),
+                ("j/k", "scroll"),
+                ("g/G", "top/end"),
+                (":", "cmd"),
+            ]
+        },
+        _ => [
+            ("Esc", "back"),
+            ("j/k", "scroll"),
+            ("R", "relations"),
+            ("X", "diagnose"),
+            ("y", "manifest"),
+            ("d", "describe"),
+            ("l", "logs"),
+            (":", "cmd"),
+        ],
+    }
+
+    v.row_keyed("hints", width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1), gap: 1, align: .Center) { v =>
+        for i in 0u64..hints.len() {
+            let (k, lbl) = hints[i]
+            v.indexed(i) { v =>
+                v.rich { v =>
+                    if i > 0 {
+                        v.span("• ", .{ foreground: th.faint.foreground })
+                    }
+                    v.span(k, .{ foreground: pal.pink, bold: true })
+                    v.span(" $lbl", .{ foreground: th.text.foreground })
+                }
+            }
+        }
+    }
+}
+
+/// Top-level retained-frame `draw` function for `bloody-k8s`.
+pub fn draw_app(mut s: AppState, mut v: tui.View<Msg>) {
+    // Auto-expire transient toast notices after 3 seconds
+    if s.toast.is_some() {
+        let now_ns = v.now()
+        if now_ns > 0u64 {
+            if s.toast_expires_ns == 0u64 {
+                s.toast_expires_ns = now_ns + 3_000_000_000u64
+            } else if now_ns >= s.toast_expires_ns {
+                s.toast = .None
+                s.toast_expires_ns = 0u64
+            }
+        }
+    }
+    let pal = build_palette(v.color_depth(), s.theme_name, s.is_light(), s.custom_colors)
+    // Poll live pod/workload logs periodically while follow mode is active
+    if (s.view_mode is ViewMode.Logs) && s.log_follow && !s.demo_mode && (!s.log_pod_name.is_empty() || !s.log_workload_pods.is_empty() || s.log_workload_auto.is_some()) {
+        let now_ns = v.now()
+        if now_ns > 0u64 {
+            if s.log_last_poll_ns == 0u64 {
+                s.log_last_poll_ns = now_ns
+            } else if now_ns >= s.log_last_poll_ns + 2_000_000_000u64 {
+                s.log_last_poll_ns = now_ns
+                if !s.log_workload_pods.is_empty() {
+                    s.pending_cmds.push(BackendCmd.FetchWorkloadLogs {
+                        pods: s.log_workload_pods.clone(),
+                        tail_lines: 200,
+                        previous: s.log_previous,
+                        title: "${s.active_kind.api_resource.kind}/${s.log_pod_name}",
+                        detail_gen: s.detail_gen,
+                    })
+                } else if s.log_workload_auto is .Some((ar, wns, wname)) {
+                    s.pending_cmds.push(BackendCmd.FetchWorkloadLogsAuto {
+                        api_resource: ar.clone(),
+                        r#namespace: wns.clone(),
+                        name: wname.clone(),
+                        tail_lines: 200,
+                        previous: s.log_previous,
+                        title: "${ar.kind}/$wname",
+                        detail_gen: s.detail_gen,
+                    })
+                } else {
+                    let cont_opt: Option<str> = if !s.log_containers.is_empty() && s.log_container_idx < s.log_containers.len() {
+                        .Some(s.log_containers[s.log_container_idx].clone())
+                    } else {
+                        .None
+                    }
+                    s.pending_cmds.push(BackendCmd.FetchLogs {
+                        r#namespace: s.log_pod_namespace.clone(),
+                        pod_name: s.log_pod_name.clone(),
+                        tail_lines: 200,
+                        container: cont_opt,
+                        previous: s.log_previous,
+                        detail_gen: s.detail_gen,
+                    })
+                }
+            }
+        }
+    }
+    let vh = v.height().to_u64()
+    // Reserve header (1) + tabs (1) + borders (2) + table header (1) + hints (1) [+ toast (1)]
+    let reserve = if s.toast is .Some(_) { 7u64 } else { 6u64 }
+    s.viewport_rows = if vh > reserve + 2 { vh - reserve } else { 4 }
+    s.table.clamp(s.rows.len(), s.viewport_rows)
+
+    v.with_theme(pal.theme) { v =>
+        let th = pal.theme
+        v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
+            // 1. Glamorous Charm top header bar
+            draw_charm_header(s, pal, mut v)
+
+            // 2. Lip Gloss view-mode tab rail
+            draw_charm_tabs(s, pal, mut v)
+
+            // 3. Main content pane
+            match s.view_mode {
+                ViewMode.Table => draw_table_view(s, pal, mut v),
+                ViewMode.Yaml | ViewMode.Describe | ViewMode.Logs => draw_text_detail(s, pal, mut v),
+                ViewMode.Diagnostics => draw_diagnostics_view(s, pal, mut v),
+                ViewMode.Relations => draw_relations_view(s, pal, mut v),
+                ViewMode.Triage => draw_triage_view(s, pal, mut v),
+                ViewMode.Rollout => draw_rollout_view(s, pal, mut v),
+                ViewMode.Diff => draw_diff_view(s, pal, mut v),
+            }
+
+            // 4. Optional toast feedback strip
+            if s.toast is .Some(t) {
+                tui.kit.toast(mut v, "toast", t.kind, t.text)
+            }
+
+            // 5. Bubble Tea keybind footer
+            draw_charm_hints(s, pal, mut v)
+        }
+
+        // 6. Active modal / palette overlays
+        match s.overlay {
+            OverlayMode.CommandPalette => draw_command_palette(s, pal, mut v),
+            OverlayMode.Filter => draw_filter_overlay(s, pal, mut v),
+            OverlayMode.DetailFilter => draw_detail_filter_overlay(s, pal, mut v),
+            OverlayMode.NamespacePicker => draw_namespace_picker(s, pal, mut v),
+            OverlayMode.ContextPicker => draw_context_picker(s, pal, mut v),
+            OverlayMode.ThemePicker => draw_theme_picker(s, pal, mut v),
+            OverlayMode.ConfirmDelete => draw_confirm_delete(s, mut v),
+            OverlayMode.Help => draw_help_overlay(pal, mut v),
+            OverlayMode.None => {},
+        }
+    }
+}
+
+priv fn draw_table_view(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let cols = s.cached_cols
+    let col_gap: u8 = if v.width() >= 140u16 { 2u8 } else { 1u8 }
+
+    v.col_keyed(
+        "table_panel",
+        width: .Fill,
+        height: .Fill,
+        background: th.base,
+        border: .Rounded,
+        border_color: th.border_focus,
+    ) { v =>
+        // Column header row with subtle elevated tint + Bubble Tea left gutter spacer + sort indicator
+        v.row_keyed("tbl_hdr", width: .Fill, height: .fixed(1), background: th.raised, gap: col_gap) { v =>
+            v.text(" ", width: .fixed(1), foreground: th.faint.foreground)
+            for ci in 0u64..cols.len() {
+                let col = cols[ci]
+                let is_sorted = if s.table.sort is .Some(sp) { sp.col == ci } else { false }
+                let label = if is_sorted {
+                    if s.table.sort is .Some(sp) {
+                        if sp.desc { "${col.title} ▼" } else { "${col.title} ▲" }
+                    } else {
+                        col.title
+                    }
+                } else {
+                    col.title
+                }
+                let fg = if is_sorted { pal.pink } else { pal.lavender }
+                tui.kit.table_cell(mut v, label, col, fg, ui.tokens.ATTR_BOLD)
+            }
+        }
+
+        if s.rows.is_empty() {
+            v.box_keyed("empty", width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+                let msg = if s.loading {
+                    "${tui.kit.spinner_glyph(s.spinner_frame)} Loading ${s.active_kind.api_resource.plural}..."
+                } else if !s.filter_query.is_empty() {
+                    "No ${s.active_kind.api_resource.plural} match filter '/${s.filter_query}'."
+                } else {
+                    "No ${s.active_kind.api_resource.plural} found."
+                }
+                v.text_untrusted(msg, foreground: th.quiet.foreground)
+            }
+        } else {
+            let (first, end) = s.table.visible_bounds(s.rows.len(), s.viewport_rows)
+            for idx in first..end {
+                let row = s.rows[idx]
+                let is_sel = idx == s.table.selected
+                let is_marked = s.selected_uids.contains(row.uid)
+                let row_bg = if is_sel { th.selected } else { th.base }
+                v.indexed(idx) { v =>
+                    v.row_keyed("row", width: .Fill, height: .fixed(1), background: row_bg, gap: col_gap) { v =>
+                        // Signature Bubble Tea pink selection bar
+                        let gutter = if is_sel { "▎" } else { " " }
+                        let gutter_fg = if is_sel { pal.pink } else { th.faint.foreground }
+                        v.text(gutter, width: .fixed(1), foreground: gutter_fg, bold: is_sel)
+
+                        for ci in 0u64..cols.len() {
+                            let raw_text = if ci < row.cells.len() { row.cells[ci] } else { "" }
+                            let display_text = if ci == 0 && is_marked {
+                                "★ $raw_text"
+                            } else {
+                                raw_text
+                            }
+                            let tone = if ci < row.tones.len() { row.tones[ci] } else { CellTone.Normal }
+                            let (fg, attr) = if is_marked && ci == 0 {
+                                (pal.pink, ui.tokens.ATTR_BOLD)
+                            } else if is_sel && (tone is CellTone.Normal) {
+                                (th.title.foreground, ui.tokens.ATTR_BOLD)
+                            } else {
+                                tone_color(th, tone)
+                            }
+                            tui.kit.table_cell(mut v, display_text, cols[ci], fg, attr)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sanitize_line_if_needed(line: str) -> str {
+    if !terminal.has_term_hazard(line) {
+        return line.clone()
+    }
+    let buf = std.bytes.Bytes.with_capacity(line.len())
+    terminal.push_sanitized(mut buf, line, true)
+    buf.to_str() ?? std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn detail_line_fg(th: tui.Theme, pal: CharmPalette, line: str) -> tui.Color {
+    if line.contains("ERROR") || line.contains("fatal") || line.contains("OOMKilled") || line.contains("PANIC") {
+        pal.coral
+    } else if line.contains("WARN") || line.contains("[Warning]") {
+        pal.amber
+    } else if line.starts_with("---") || line.starts_with("===") || line.ends_with(":") {
+        pal.lavender
+    } else {
+        th.text.foreground
+    }
+}
+
+priv fn draw_detail_line(
+    line: str,
+    fg: tui.Color,
+    row_bg: tui.Color,
+    query: str,
+    case_sensitive: bool,
+    pal: CharmPalette,
+    th: tui.Theme,
+    mut v: tui.View<Msg>,
+) {
+    if query.is_empty() {
+        v.text_untrusted(line, width: .Fill, height: .fixed(1), foreground: fg, background: row_bg)
+        return
+    }
+    let safe_line = sanitize_line_if_needed(line)
+    let ranges = line_match_ranges(safe_line, query, case_sensitive)
+    if ranges.is_empty() {
+        v.text(safe_line, width: .Fill, height: .fixed(1), foreground: fg, background: row_bg)
+        return
+    }
+    v.rich(width: .Fill, height: .fixed(1), background: row_bg) { v =>
+        let pos = 0u64
+        for ri in 0u64..ranges.len() {
+            let (rs, re) = ranges[ri]
+            if rs > pos {
+                let pre: view str = safe_line[pos..rs]
+                v.span(pre, .{ foreground: fg, background: row_bg })
+            }
+            let hit: view str = safe_line[rs..re]
+            v.span(hit, .{ foreground: th.sunken, background: pal.amber, bold: true })
+            pos = re
+        }
+        if pos < safe_line.len() {
+            let tail: view str = safe_line[pos..safe_line.len()]
+            v.span(tail, .{ foreground: fg, background: row_bg })
+        }
+    }
+}
+
+priv fn draw_text_detail(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let is_logs = s.view_mode is ViewMode.Logs
+    let has_filter = s.detail_has_active_filter()
+    let total_raw = s.detail_lines.len()
+    let match_count = s.detail_filtered_indices.len()
+    let use_filtered = s.detail_filter_mode && has_filter
+
+    v.col_keyed(
+        "detail_panel",
+        width: .Fill,
+        height: .Fill,
+        background: th.base,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .x(1),
+    ) { v =>
+        v.row_keyed("detail_hdr", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { v =>
+            v.badge(" ✦ ${s.detail_title} ", .{
+                foreground: pal.brand_fg,
+                background: pal.brand_bg,
+                bold: true,
+            })
+            if s.secret_decoded && s.is_detail_secret() && (s.view_mode is ViewMode.Yaml || s.view_mode is ViewMode.Describe) {
+                v.badge(" 🔓 DECODED (in-memory) ", .{
+                    foreground: pal.amber,
+                    background: pal.pill_bg,
+                    bold: true,
+                })
+            }
+            if is_logs {
+                let follow_lbl = if s.log_follow { " FOLLOWING " } else { " PAUSED " }
+                let follow_fg = if s.log_follow { pal.mint } else { pal.amber }
+                v.badge(follow_lbl, .{
+                    foreground: follow_fg,
+                    background: pal.pill_bg,
+                    bold: true,
+                })
+                if s.log_containers.len() > 1 && s.log_container_idx < s.log_containers.len() {
+                    v.badge(" ctr:${s.log_containers[s.log_container_idx]} ", .{
+                        foreground: pal.lavender,
+                        background: pal.pill_bg,
+                        bold: true,
+                    })
+                }
+                if s.log_workload_pods.len() > 1 {
+                    v.badge(" ${s.log_workload_pods.len()} pods ", .{
+                        foreground: pal.sky,
+                        background: pal.pill_bg,
+                        bold: true,
+                    })
+                }
+                if s.log_previous {
+                    v.badge(" PREVIOUS ", .{
+                        foreground: pal.amber,
+                        background: pal.pill_bg,
+                        bold: true,
+                    })
+                }
+                if s.log_json_pretty {
+                    v.badge(" JSON ", .{
+                        foreground: pal.mint,
+                        background: pal.pill_bg,
+                        bold: true,
+                    })
+                }
+            }
+            if has_filter {
+                let mode_lbl = if s.detail_filter_mode { "FILTER" } else { "FIND" }
+                let mode_fg = if s.detail_filter_mode { pal.mint } else { pal.sky }
+                v.badge(" $mode_lbl ", .{
+                    foreground: mode_fg,
+                    background: pal.pill_bg,
+                    bold: true,
+                })
+            }
+            if is_logs && !(s.log_level_filter is LogLevelFilter.All) {
+                let lvl_fg = if s.log_level_filter is LogLevelFilter.Error { pal.coral } else { pal.amber }
+                v.badge(" ${s.log_level_filter.label()} ", .{
+                    foreground: lvl_fg,
+                    background: pal.pill_bg,
+                    bold: true,
+                })
+            }
+            if s.detail_case_sensitive {
+                v.badge(" Aa ", .{
+                    foreground: pal.lavender,
+                    background: pal.pill_bg,
+                    bold: true,
+                })
+            }
+            if !s.detail_filter_query.is_empty() {
+                v.badge(" / ${s.detail_filter_query} ", .{
+                    foreground: pal.amber,
+                    background: pal.pill_bg,
+                    bold: true,
+                })
+            }
+            v.spacer(.Fill, .fixed(1))
+            let count_lbl = if use_filtered {
+                "$match_count/$total_raw lines"
+            } else if has_filter {
+                if match_count > 0 {
+                    "match ${s.detail_match_cursor + 1}/$match_count · $total_raw lines"
+                } else {
+                    "0 matches · $total_raw lines"
+                }
+            } else {
+                "$total_raw lines"
+            }
+            v.text(count_lbl, foreground: th.quiet.foreground)
+        }
+        v.divider(foreground: th.border, border: .Single)
+
+        let total = if use_filtered { match_count } else { total_raw }
+        if total_raw == 0 {
+            v.text("(empty)", foreground: th.quiet.foreground)
+        } else if total == 0 {
+            v.box_keyed("detail_empty_filter", width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+                let reason = if !s.detail_filter_query.is_empty() && is_logs && !(s.log_level_filter is LogLevelFilter.All) {
+                    "No ${s.log_level_filter.label()} lines match '/${s.detail_filter_query}'."
+                } else if !s.detail_filter_query.is_empty() {
+                    "No lines match '/${s.detail_filter_query}'."
+                } else {
+                    "No ${s.log_level_filter.label()} lines found."
+                }
+                v.text_untrusted("$reason Press Esc to clear or f to show all context.", foreground: th.quiet.foreground)
+            }
+        } else {
+            let max_vis = s.detail_page_size()
+            let max_scroll = s.detail_max_scroll()
+            let start = if s.detail_scroll > max_scroll { max_scroll } else { s.detail_scroll }
+            let end = if start + max_vis > total { total } else { start + max_vis }
+            let focus_orig_idx: Option<u64> = if !s.detail_filter_mode && has_filter && match_count > 0 && s.detail_match_cursor < match_count {
+                .Some(s.detail_filtered_indices[s.detail_match_cursor])
+            } else {
+                .None
+            }
+            for i in start..end {
+                let orig_idx = if use_filtered { s.detail_filtered_indices[i] } else { i }
+                let line = s.detail_lines[orig_idx]
+                let fg = detail_line_fg(th, pal, line)
+                let is_focus = if focus_orig_idx is .Some(fi) { fi == orig_idx } else { false }
+                let row_bg = if is_focus { th.selected } else { th.base }
+                v.indexed(i) { v =>
+                    draw_detail_line(line, fg, row_bg, s.detail_filter_query, s.detail_case_sensitive, pal, th, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_diagnostics_view(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    v.col_keyed(
+        "diag_panel",
+        width: .Fill,
+        height: .Fill,
+        background: th.base,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .x(1),
+        gap: 1,
+    ) { v =>
+        if s.incident is .Some(rep) {
+            let (h_fg, h_attr) = tone_color(th, rep.health.tone())
+            v.row_keyed("diag_hdr", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { v =>
+                v.badge(" ${rep.health.label()} ", .{ foreground: h_fg, background: pal.pill_bg, attributes: h_attr, bold: true })
+                v.text_untrusted(rep.headline, foreground: th.title.foreground, bold: true)
+            }
+            v.divider(foreground: th.border, border: .Single)
+
+            if rep.findings.is_empty() {
+                v.col_keyed(
+                    "diag_ok",
+                    width: .Fill,
+                    height: .Hug,
+                    background: pal.pill_bg,
+                    border: .LeftThick,
+                    border_color: pal.mint,
+                    padding: .x(1),
+                ) { v =>
+                    v.text("✓ All deterministic checks passed. No container crashes, scheduling blocks, or degraded conditions.", foreground: pal.mint, bold: true)
+                }
+            } else {
+                let n_find = rep.findings.len()
+                let vh = v.height().to_u64()
+                let max_find_vis: u64 = if vh > 10 {
+                    let avail = (vh - 8) / 4
+                    if avail > 0 { avail } else { 1u64 }
+                } else {
+                    2u64
+                }
+                let f_start: u64 = if s.detail_scroll < n_find { s.detail_scroll } else { n_find }
+                let f_end: u64 = if f_start + max_find_vis > n_find { n_find } else { f_start + max_find_vis }
+                for i in f_start..f_end {
+                    let f = rep.findings[i]
+                    let (sf, sa) = tone_color(th, f.severity.tone())
+                    let safe_title = sanitize_line_if_needed(f.title)
+                    v.indexed(i) { v =>
+                        v.col_keyed(
+                            "finding",
+                            width: .Fill,
+                            height: .Hug,
+                            background: pal.pill_bg,
+                            border: .LeftThick,
+                            border_color: sf,
+                            padding: .x(1),
+                        ) { v =>
+                            v.rich { v =>
+                                v.span("[${f.severity.label()}] ", .{ foreground: sf, attributes: sa, bold: true })
+                                v.span(safe_title, .{ foreground: th.title.foreground, bold: true })
+                            }
+                            v.text_untrusted("  Evidence: ${f.evidence}", foreground: th.quiet.foreground)
+                            v.text_untrusted("  Hint:     ${f.hint}", foreground: pal.sky)
+                        }
+                    }
+                }
+            }
+
+            if !rep.warning_events.is_empty() {
+                let n_find = rep.findings.len()
+                let n_ev = rep.warning_events.len()
+                let ev_start: u64 = if s.detail_scroll > n_find {
+                    let off = s.detail_scroll - n_find
+                    if off >= n_ev { n_ev - 1 } else { off }
+                } else {
+                    0u64
+                }
+                let vh = v.height().to_u64()
+                let ev_vis: u64 = if vh > 10 { vh - 8 } else { 4u64 }
+                let ev_end: u64 = if ev_start + ev_vis > n_ev { n_ev } else { ev_start + ev_vis }
+                v.divider(foreground: th.border, border: .Single)
+                v.text("Related Warning Events (${n_ev})", foreground: pal.amber, bold: true)
+                for i in ev_start..ev_end {
+                    v.indexed(i) { v =>
+                        v.text_untrusted("  ▸ ${rep.warning_events[i]}", foreground: pal.amber)
+                    }
+                }
+            }
+        } else {
+            v.text("Select a resource and press 'X' to run deterministic diagnostics.", foreground: th.quiet.foreground)
+        }
+    }
+}
+
+priv fn draw_relations_view(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    v.col_keyed(
+        "rel_panel",
+        width: .Fill,
+        height: .Fill,
+        background: th.base,
+        border: .Rounded,
+        border_color: pal.pink,
+        padding: .x(1),
+    ) { v =>
+        if s.relations is .Some(rels) {
+            let loc = if rels.target_namespace.is_empty() {
+                rels.target_name.clone()
+            } else {
+                "${rels.target_namespace}/${rels.target_name}"
+            }
+            let (st_fg, st_attr) = tone_color(th, rels.target_tone)
+
+            // Focal resource hero card (Lip Gloss left-accented header)
+            v.row_keyed(
+                "rel_hero",
+                width: .Fill,
+                height: .fixed(1),
+                background: pal.pill_bg,
+                padding: .x(1),
+                gap: 1,
+                align: .Center,
+            ) { v =>
+                v.badge(" ◆ ${rels.target_kind} ", .{
+                    foreground: pal.brand_fg,
+                    background: pal.brand_bg,
+                    bold: true,
+                })
+                v.text_untrusted(loc, foreground: th.title.foreground, bold: true)
+                v.badge(" ${rels.target_status} ", .{
+                    foreground: st_fg,
+                    background: th.sunken,
+                    attributes: st_attr,
+                    bold: true,
+                })
+                v.spacer(.Fill, .fixed(1))
+                v.text("${rels.items.len()} relation(s) · Enter to jump", foreground: th.quiet.foreground)
+            }
+            v.divider(foreground: th.border, border: .Single)
+
+            if rels.items.is_empty() {
+                v.box_keyed("rel_empty", width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+                    v.text("No related resources discovered for this object yet.", foreground: th.quiet.foreground)
+                }
+            } else {
+                let total = rels.items.len()
+                let cur = if s.relations_cursor >= total { total - 1 } else { s.relations_cursor }
+                let ev_reserve: u64 = if rels.event_summary.is_empty() { 0u64 } else { 6u64 }
+                let vh = v.height().to_u64()
+                let max_vis: u64 = if vh > 10 + ev_reserve { vh - 8 - ev_reserve } else { 4u64 }
+                let start: u64 = if cur >= max_vis { cur + 1 - max_vis } else { 0u64 }
+                let end: u64 = if start + max_vis > total { total } else { start + max_vis }
+                let prev_group: Option<RelationGroup> = .None
+                for i in start..end {
+                    let item = rels.items[i]
+                    let is_new_group = if prev_group is .Some(pg) { pg != item.group } else { true }
+                    if is_new_group {
+                        let (gfg, _) = tone_color(th, item.group.tone())
+                        v.indexed(i) { v =>
+                            v.row_keyed("rel_grp", width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
+                                v.text(item.group.title(), foreground: gfg, bold: true)
+                            }
+                        }
+                        prev_group = .Some(item.group)
+                    }
+
+                    let is_cur = i == cur
+                    let row_bg = if is_cur { th.selected } else { th.base }
+                    let (kfg, kattr) = tone_color(th, item.tone)
+                    let target_loc = if item.r#namespace.is_empty() {
+                        item.name.clone()
+                    } else {
+                        "${item.r#namespace}/${item.name}"
+                    }
+
+                    v.indexed(i) { v =>
+                        v.row_keyed("rel_row", width: .Fill, height: .fixed(1), background: row_bg, padding: .x(1), gap: 1, align: .Center) { v =>
+                            let marker = if is_cur { "▸" } else if item.depth >= 2 { " " } else { "├" }
+                            let mfg = if is_cur { pal.pink } else { th.faint.foreground }
+                            v.text(marker, width: .fixed(1), foreground: mfg, bold: is_cur)
+                            if item.depth >= 2 {
+                                v.text_untrusted("  └─ ${item.relation}", width: .fixed(16), foreground: th.quiet.foreground)
+                            } else {
+                                v.text_untrusted(item.relation, width: .fixed(16), foreground: th.quiet.foreground)
+                            }
+                            v.badge(" ${item.kind} ", .{
+                                foreground: kfg,
+                                background: pal.pill_bg,
+                                bold: true,
+                            })
+                            v.text_untrusted(
+                                target_loc,
+                                width: .Fill,
+                                foreground: if is_cur { th.title.foreground } else { th.text.foreground },
+                                bold: is_cur,
+                            )
+                            if !item.health_badge.is_empty() {
+                                v.badge(" ${item.health_badge} ", .{
+                                    foreground: kfg,
+                                    background: th.sunken,
+                                    attributes: kattr,
+                                    bold: true,
+                                })
+                            }
+                            v.text_untrusted(item.detail, foreground: th.quiet.foreground)
+                            if is_cur {
+                                v.text("↵ jump", foreground: pal.pink, bold: true)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !rels.event_summary.is_empty() {
+                v.divider(foreground: th.border, border: .Single)
+                v.text("Recent Events (${rels.event_summary.len()})", foreground: pal.amber, bold: true)
+                let max_ev = if rels.event_summary.len() > 4 { 4u64 } else { rels.event_summary.len() }
+                for ei in 0u64..max_ev {
+                    let line = rels.event_summary[ei]
+                    let efg = if line.contains("[Warning]") { pal.amber } else { th.quiet.foreground }
+                    v.text_untrusted("  • $line", foreground: efg)
+                }
+            }
+        } else {
+            v.box_keyed("rel_loading", width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+                v.text("${tui.kit.spinner_glyph(s.spinner_frame)} Discovering relations...", foreground: pal.pink)
+            }
+        }
+    }
+}
+
+priv fn draw_triage_view(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    v.col_keyed(
+        "triage_panel",
+        width: .Fill,
+        height: .Fill,
+        background: th.base,
+        border: .Rounded,
+        border_color: pal.coral,
+        padding: .x(1),
+    ) { v =>
+        if s.triage is .Some(rep) {
+            v.row_keyed(
+                "triage_hdr",
+                width: .Fill,
+                height: .fixed(1),
+                background: pal.pill_bg,
+                padding: .x(1),
+                gap: 1,
+                align: .Center,
+            ) { v =>
+                v.badge(" ✖ ${rep.failing_count} FAIL ", .{
+                    foreground: pal.coral,
+                    background: th.sunken,
+                    bold: true,
+                })
+                v.badge(" ▲ ${rep.degraded_count} DEGR ", .{
+                    foreground: pal.amber,
+                    background: th.sunken,
+                    bold: true,
+                })
+                v.badge(" ◐ ${rep.progressing_count} PROG ", .{
+                    foreground: pal.sky,
+                    background: th.sunken,
+                    bold: true,
+                })
+                v.badge(" ● ${rep.healthy_count} OK ", .{
+                    foreground: pal.mint,
+                    background: th.sunken,
+                    bold: true,
+                })
+                v.spacer(.Fill, .fixed(1))
+                v.text("${rep.total_scanned} scanned", foreground: th.quiet.foreground)
+            }
+            v.divider(foreground: th.border, border: .Single)
+
+            if rep.items.is_empty() {
+                v.box_keyed("triage_empty", width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+                    v.text("✦ Cluster looks healthy — no active incidents found", foreground: pal.mint, bold: true)
+                }
+            } else {
+                let total = rep.items.len()
+                let cur = if s.triage_cursor >= total { total - 1 } else { s.triage_cursor }
+                let max_vis = if s.viewport_rows > 1 { s.viewport_rows - 1 } else { 4u64 }
+                let start: u64 = if cur >= max_vis {
+                    cur + 1 - max_vis
+                } else {
+                    0u64
+                }
+                let end: u64 = if start + max_vis > total { total } else { start + max_vis }
+
+                for i in start..end {
+                    let item = rep.items[i]
+                    let is_cur = i == cur
+                    let row_bg = if is_cur { th.selected } else { th.base }
+                    let (hfg, hattr) = tone_color(th, item.health.tone())
+                    let ref_str = format_resource_ref(item.r#namespace, item.name)
+                    let badge = triage_health_badge(item.health)
+
+                    v.indexed(i) { v =>
+                        v.row_keyed("triage_row", width: .Fill, height: .fixed(1), background: row_bg, padding: .x(1), gap: 1, align: .Center) { v =>
+                            let marker = if is_cur { "▸" } else { " " }
+                            let mfg = if is_cur { pal.pink } else { th.faint.foreground }
+                            v.text(marker, width: .fixed(1), foreground: mfg, bold: is_cur)
+                            v.badge(" $badge ", .{
+                                foreground: hfg,
+                                background: pal.pill_bg,
+                                attributes: hattr,
+                                bold: true,
+                            })
+                            v.text_untrusted(item.kind, width: .fixed(14), foreground: pal.lavender, bold: is_cur)
+                            v.text_untrusted(
+                                ref_str,
+                                width: .fixed(32),
+                                foreground: if is_cur { th.title.foreground } else { th.text.foreground },
+                                bold: is_cur,
+                            )
+                            v.text_untrusted(item.headline, width: .Fill, foreground: th.quiet.foreground)
+                            if item.warning_event_count > 0 {
+                                v.badge(" ${item.warning_event_count} warn ev ", .{
+                                    foreground: pal.amber,
+                                    background: pal.pill_bg,
+                                    bold: true,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            v.box_keyed("triage_loading", width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+                v.text("Press '!' to run cluster-wide incident triage.", foreground: th.quiet.foreground)
+            }
+        }
+    }
+}
+
+priv fn draw_rollout_view(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    v.col_keyed(
+        "rollout_panel",
+        width: .Fill,
+        height: .Fill,
+        background: th.base,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .x(1),
+    ) { v =>
+        if s.rollout is .Some(hist) {
+            let loc = if hist.target_namespace.is_empty() {
+                hist.target_name.clone()
+            } else {
+                "${hist.target_namespace}/${hist.target_name}"
+            }
+            let (st_fg, st_attr) = tone_color(th, hist.status_tone)
+
+            v.row_keyed(
+                "rollout_hdr",
+                width: .Fill,
+                height: .fixed(1),
+                background: pal.pill_bg,
+                padding: .x(1),
+                gap: 1,
+                align: .Center,
+            ) { v =>
+                v.badge(" ✦ ${hist.target_kind} ", .{
+                    foreground: pal.brand_fg,
+                    background: pal.brand_bg,
+                    bold: true,
+                })
+                v.text_untrusted(loc, foreground: th.title.foreground, bold: true)
+                v.badge(" ${hist.status_text} ", .{
+                    foreground: st_fg,
+                    background: th.sunken,
+                    attributes: st_attr,
+                    bold: true,
+                })
+                v.badge(" ${hist.strategy} ", .{
+                    foreground: pal.lavender,
+                    background: th.sunken,
+                })
+                if hist.paused {
+                    v.badge(" PAUSED ", .{
+                        foreground: pal.amber,
+                        background: th.sunken,
+                        bold: true,
+                    })
+                }
+                v.spacer(.Fill, .fixed(1))
+                v.text(
+                    "desired:${hist.desired_replicas} updated:${hist.updated_replicas} ready:${hist.ready_replicas} avail:${hist.available_replicas}",
+                    foreground: th.quiet.foreground,
+                )
+            }
+            v.divider(foreground: th.border, border: .Single)
+
+            // Column header row
+            v.row_keyed("rollout_cols", width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1), gap: 1) { v =>
+                v.text("REV", width: .fixed(5), foreground: pal.lavender, bold: true)
+                v.text("CUR", width: .fixed(5), foreground: pal.lavender, bold: true)
+                v.text("REPLICASET", width: .fixed(26), foreground: pal.lavender, bold: true)
+                v.text("READY", width: .fixed(9), foreground: pal.lavender, bold: true)
+                v.text("AGE", width: .fixed(7), foreground: pal.lavender, bold: true)
+                v.text("IMAGES", width: .fixed(34), foreground: pal.lavender, bold: true)
+                v.text("CHANGE-CAUSE", width: .Fill, foreground: pal.lavender, bold: true)
+            }
+
+            if hist.revisions.is_empty() {
+                v.box_keyed("rollout_empty", width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+                    v.text("No ReplicaSet revisions found for this Deployment.", foreground: th.quiet.foreground)
+                }
+            } else {
+                let total = hist.revisions.len()
+                let cur = if s.rollout_cursor >= total { total - 1 } else { s.rollout_cursor }
+                let vh = v.height().to_u64()
+                let max_vis: u64 = if vh > 10 { vh - 8 } else { 4u64 }
+                let start: u64 = if cur >= max_vis { cur + 1 - max_vis } else { 0u64 }
+                let end: u64 = if start + max_vis > total { total } else { start + max_vis }
+                for i in start..end {
+                    let rev = hist.revisions[i]
+                    let is_sel = i == cur
+                    let row_bg = if is_sel || rev.is_current { th.selected } else { th.base }
+                    let img_str = if rev.images.is_empty() { "<none>" } else { std.text.join(rev.images, ", ") }
+                    let cause_str = if rev.change_cause.is_empty() { "-" } else { rev.change_cause.clone() }
+                    let ready_str = "${rev.ready}/${rev.desired}"
+                    v.indexed(i) { v =>
+                        v.row_keyed("rollout_row", width: .Fill, height: .fixed(1), background: row_bg, padding: .x(1), gap: 1, align: .Center) { v =>
+                            v.text("#${rev.revision}", width: .fixed(5), foreground: if rev.is_current { pal.pink } else { th.text.foreground }, bold: rev.is_current)
+                            if rev.is_current {
+                                v.badge(" ★ ", .{ foreground: pal.mint, background: pal.pill_bg, bold: true })
+                            } else {
+                                v.text("   ", width: .fixed(5), foreground: th.faint.foreground)
+                            }
+                            v.text_untrusted(rev.rs_name, width: .fixed(26), foreground: if rev.is_current { th.title.foreground } else { th.text.foreground }, bold: rev.is_current)
+                            v.text(ready_str, width: .fixed(9), foreground: if rev.ready >= rev.desired && rev.desired > 0 { pal.mint } else { th.quiet.foreground })
+                            v.text(rev.age, width: .fixed(7), foreground: th.quiet.foreground)
+                            v.text_untrusted(img_str, width: .fixed(34), foreground: pal.sky)
+                            v.text_untrusted(cause_str, width: .Fill, foreground: th.quiet.foreground)
+                        }
+                    }
+                }
+            }
+        } else {
+            v.box_keyed("rollout_none", width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+                let msg = if s.loading {
+                    "${tui.kit.spinner_glyph(s.spinner_frame)} Loading rollout history & ReplicaSets..."
+                } else {
+                    "Select a Deployment and press 'O' to inspect rollout history."
+                }
+                v.text(msg, foreground: th.quiet.foreground)
+            }
+        }
+    }
+}
+
+priv fn draw_diff_view(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    v.col_keyed(
+        "diff_panel",
+        width: .Fill,
+        height: .Fill,
+        background: th.base,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .x(1),
+    ) { v =>
+        if s.diff_report is .Some(rep) {
+            v.row_keyed(
+                "diff_hdr",
+                width: .Fill,
+                height: .fixed(1),
+                background: pal.pill_bg,
+                padding: .x(1),
+                gap: 1,
+                align: .Center,
+            ) { v =>
+                v.badge(" 📌 ${rep.baseline_label} ", .{
+                    foreground: pal.brand_fg,
+                    background: pal.brand_bg,
+                    bold: true,
+                })
+                v.badge(" +${rep.added_count} added ", .{
+                    foreground: pal.mint,
+                    background: th.sunken,
+                    bold: true,
+                })
+                v.badge(" -${rep.removed_count} removed ", .{
+                    foreground: pal.coral,
+                    background: th.sunken,
+                    bold: true,
+                })
+                v.badge(" ~${rep.modified_count} modified ", .{
+                    foreground: pal.amber,
+                    background: th.sunken,
+                    bold: true,
+                })
+                v.badge(" ${rep.unchanged_count} unchanged ", .{
+                    foreground: th.quiet.foreground,
+                    background: th.sunken,
+                })
+                v.spacer(.Fill, .fixed(1))
+                v.text("${rep.plural}", foreground: pal.lavender, bold: true)
+            }
+            v.divider(foreground: th.border, border: .Single)
+
+            if rep.changes.is_empty() {
+                v.box_keyed("diff_empty", width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+                    v.text_untrusted("✦ No drift since baseline '${rep.baseline_label}'", foreground: pal.mint, bold: true)
+                }
+            } else {
+                let total = rep.changes.len()
+                let cur = if s.diff_cursor >= total { total - 1 } else { s.diff_cursor }
+                let max_vis = if s.viewport_rows > 1 { s.viewport_rows - 1 } else { 4u64 }
+                let start: u64 = if cur >= max_vis {
+                    cur + 1 - max_vis
+                } else {
+                    0u64
+                }
+                let end: u64 = if start + max_vis > total { total } else { start + max_vis }
+
+                for i in start..end {
+                    let ch = rep.changes[i]
+                    let is_cur = i == cur
+                    let row_bg = if is_cur { th.selected } else { th.base }
+                    let (cfg, cattr) = tone_color(th, ch.kind.tone())
+                    let ref_str = format_resource_ref(ch.r#namespace, ch.name)
+
+                    v.indexed(i) { v =>
+                        v.row_keyed("diff_row", width: .Fill, height: .fixed(1), background: row_bg, padding: .x(1), gap: 1, align: .Center) { v =>
+                            let marker = if is_cur { "▸" } else { " " }
+                            let mfg = if is_cur { pal.pink } else { th.faint.foreground }
+                            v.text(marker, width: .fixed(1), foreground: mfg, bold: is_cur)
+                            v.badge(" ${ch.kind.symbol()} ", .{
+                                foreground: cfg,
+                                background: pal.pill_bg,
+                                attributes: cattr,
+                                bold: true,
+                            })
+                            v.text_untrusted(
+                                ref_str,
+                                width: .fixed(34),
+                                foreground: if is_cur { th.title.foreground } else { th.text.foreground },
+                                bold: is_cur,
+                            )
+                            v.text_untrusted(ch.summary, width: .Fill, foreground: th.quiet.foreground)
+                        }
+                    }
+                }
+            }
+        } else {
+            v.box_keyed("diff_none", width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+                v.text("Press 'B' to bookmark a baseline, then 'D' to inspect snapshot drift.", foreground: th.quiet.foreground)
+            }
+        }
+    }
+}
+
+priv fn clamp_modal_width(vw: u16, target: u16) -> u16 {
+    let max_w = if vw > 4u16 { vw - 4u16 } else { vw }
+    if target > max_w { max_w } else { target }
+}
+
+priv fn draw_command_palette(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let ranked = rank_palette(s.catalog, s.palette_input, 10)
+    let mw = clamp_modal_width(v.width(), 66u16)
+    tui.kit.modal(mut v, "cmd_palette", "✦ Command Palette (resource alias, CRD, or command)", .{
+        width: .fixed(mw),
+        height: .Hug,
+        border: .Rounded,
+        border_color: th.border_focus,
+        backdrop: true,
+        trap_focus: true,
+    }) { v =>
+        v.row_keyed("cmd_in", width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1)) { v =>
+            v.text(": ", foreground: pal.pink, bold: true)
+            v.text_untrusted("${s.palette_input}█", foreground: th.title.foreground, bold: true)
+        }
+        v.divider(foreground: th.border, border: .Single)
+        if ranked.is_empty() {
+            v.text("No matching resources or commands", foreground: th.quiet.foreground)
+        } else {
+            for i in 0u64..ranked.len() {
+                let m = ranked[i]
+                let is_cur = i == s.palette_cursor
+                let bg = if is_cur { th.selected } else { th.overlay }
+                let fg = if is_cur { th.title.foreground } else { th.text.foreground }
+                v.indexed(i) { v =>
+                    v.row_keyed("pm", width: .Fill, height: .fixed(1), background: bg, gap: 1, padding: .x(1)) { v =>
+                        v.text(if is_cur { "▸" } else { " " }, width: .fixed(1), foreground: pal.pink, bold: is_cur)
+                        v.text_untrusted(m.command, width: .fixed(18), foreground: fg, bold: is_cur)
+                        v.text_untrusted(m.subtitle, width: .Fill, foreground: th.quiet.foreground)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_filter_overlay(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let mw = clamp_modal_width(v.width(), 56u16)
+    tui.kit.modal(mut v, "filter_modal", "✦ Filter Rows (Enter to apply, Esc to clear)", .{
+        width: .fixed(mw),
+        height: .Hug,
+        border: .Rounded,
+        border_color: pal.amber,
+        backdrop: false,
+        trap_focus: true,
+    }) { v =>
+        v.row_keyed("flt_in", width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1)) { v =>
+            v.text("/ ", foreground: pal.amber, bold: true)
+            v.text_untrusted("${s.filter_input}█", foreground: th.title.foreground, bold: true)
+        }
+    }
+}
+
+priv fn draw_detail_filter_overlay(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let is_logs = s.view_mode is ViewMode.Logs
+    let mode_word = if s.detail_filter_mode { "Filter" } else { "Search" }
+    let target_word = if is_logs { "Logs" } else { "Detail" }
+    let has_filter = s.detail_has_active_filter()
+    let match_lbl = if has_filter {
+        "${s.detail_filtered_indices.len()}/${s.detail_lines.len()}"
+    } else {
+        "${s.detail_lines.len()} lines"
+    }
+    let mw = clamp_modal_width(v.width(), 62u16)
+    tui.kit.modal(mut v, "detail_filter_modal", "✦ $mode_word $target_word", .{
+        width: .fixed(mw),
+        height: .Hug,
+        border: .Rounded,
+        border_color: pal.amber,
+        backdrop: false,
+        trap_focus: true,
+    }) { v =>
+        v.row_keyed("dflt_in", width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1), gap: 1, align: .Center) { v =>
+            v.text("/", foreground: pal.amber, bold: true)
+            v.text_untrusted("${s.detail_filter_input}█", width: .Fill, foreground: th.title.foreground, bold: true)
+            v.text(match_lbl, foreground: if has_filter && s.detail_filtered_indices.is_empty() { pal.coral } else { pal.mint }, bold: true)
+        }
+        v.row_keyed("dflt_hint", width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
+            v.text("Enter apply • Tab mode (Filter/Find) • Esc clear", foreground: th.quiet.foreground)
+        }
+    }
+}
+
+priv fn draw_namespace_picker(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let mw = clamp_modal_width(v.width(), 48u16)
+    let total = s.namespaces.len() + 1u64
+    let cur = if s.picker_cursor >= total { total - 1 } else { s.picker_cursor }
+    let vh = v.height().to_u64()
+    let max_vis: u64 = if vh > 8 {
+        let avail = vh - 6
+        if avail > 18 { 18u64 } else { avail }
+    } else {
+        6u64
+    }
+    let start: u64 = if cur >= max_vis { cur + 1 - max_vis } else { 0u64 }
+    let end: u64 = if start + max_vis > total { total } else { start + max_vis }
+
+    tui.kit.modal(mut v, "ns_picker", "✦ Select Namespace (Enter to switch, Esc to cancel)", .{
+        width: .fixed(mw),
+        height: .Hug,
+        border: .Rounded,
+        border_color: th.border_focus,
+        backdrop: true,
+        trap_focus: true,
+    }) { v =>
+        for idx in start..end {
+            if idx == 0u64 {
+                let all_sel = cur == 0u64
+                v.row_keyed("ns_all", width: .Fill, height: .fixed(1), background: if all_sel { th.selected } else { th.overlay }, padding: .x(1)) { v =>
+                    let marker = if s.active_namespace.is_none() { "● " } else { "  " }
+                    let prefix = if all_sel { "▸ " } else { "  " }
+                    v.text("$prefix${marker}<all namespaces>", foreground: if all_sel { pal.pink } else { th.text.foreground }, bold: all_sel)
+                }
+            } else {
+                let i = idx - 1u64
+                let ns = s.namespaces[i]
+                let is_cur = cur == idx
+                let is_active = if s.active_namespace is .Some(a) { a == ns } else { false }
+                let marker = if is_active { "● " } else { "  " }
+                let prefix = if is_cur { "▸ " } else { "  " }
+                v.indexed(i) { v =>
+                    v.row_keyed("ns_item", width: .Fill, height: .fixed(1), background: if is_cur { th.selected } else { th.overlay }, padding: .x(1)) { v =>
+                        v.text_untrusted("$prefix$marker$ns", foreground: if is_cur { pal.pink } else { th.text.foreground }, bold: is_cur)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_context_picker(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let mw = clamp_modal_width(v.width(), 54u16)
+    tui.kit.modal(mut v, "ctx_picker", "✦ Select Kubernetes Context", .{
+        width: .fixed(mw),
+        height: .Hug,
+        border: .Rounded,
+        border_color: th.border_focus,
+        backdrop: true,
+        trap_focus: true,
+    }) { v =>
+        if s.contexts.is_empty() {
+            v.text("No contexts found in kubeconfig.", foreground: th.quiet.foreground)
+        } else {
+            let total = s.contexts.len()
+            let cur = if s.picker_cursor >= total { total - 1 } else { s.picker_cursor }
+            let vh = v.height().to_u64()
+            let max_vis: u64 = if vh > 8 {
+                let avail = vh - 6
+                if avail > 18 { 18u64 } else { avail }
+            } else {
+                6u64
+            }
+            let start: u64 = if cur >= max_vis { cur + 1 - max_vis } else { 0u64 }
+            let end: u64 = if start + max_vis > total { total } else { start + max_vis }
+            for i in start..end {
+                let ctx = s.contexts[i]
+                let is_cur = cur == i
+                let marker = if ctx == s.context_name { "● " } else { "  " }
+                let prefix = if is_cur { "▸ " } else { "  " }
+                v.indexed(i) { v =>
+                    v.row_keyed("ctx_item", width: .Fill, height: .fixed(1), background: if is_cur { th.selected } else { th.overlay }, padding: .x(1)) { v =>
+                        v.text_untrusted("$prefix$marker$ctx", foreground: if is_cur { pal.pink } else { th.text.foreground }, bold: is_cur)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_theme_picker(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let themes = builtin_themes()
+    let vh = v.height().to_u64()
+    let max_vis: u64 = if vh > 10 {
+        let avail = vh - 8
+        if avail > 16 { 16u64 } else { avail }
+    } else {
+        8u64
+    }
+    let start: u64 = if s.picker_cursor >= max_vis {
+        s.picker_cursor + 1 - max_vis
+    } else {
+        0u64
+    }
+    let end: u64 = if start + max_vis > themes.len() {
+        themes.len()
+    } else {
+        start + max_vis
+    }
+
+    let is_l = s.is_light()
+    let mode_lbl = s.appearance.label(s.system_is_light)
+
+    let mw = clamp_modal_width(v.width(), 74u16)
+    tui.kit.modal(mut v, "theme_picker", "✦ Theme (${s.picker_cursor + 1}/${themes.len()}) · Tab: $mode_lbl · Enter save", .{
+        width: .fixed(mw),
+        height: .Hug,
+        border: .Rounded,
+        border_color: th.border_focus,
+        backdrop: true,
+        trap_focus: true,
+    }) { v =>
+        v.row_keyed("th_mode_bar", width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1), gap: 1, align: .Center) { v =>
+            v.text("Appearance:", foreground: th.quiet.foreground)
+            let is_auto = s.appearance is AppearanceMode.Auto
+            let is_dark = s.appearance is AppearanceMode.Dark
+            let is_light_m = s.appearance is AppearanceMode.Light
+            v.badge(" Auto (System) ", .{
+                foreground: if is_auto { pal.brand_fg } else { th.quiet.foreground },
+                background: if is_auto { pal.brand_bg } else { pal.pill_bg },
+                bold: is_auto,
+            })
+            v.badge(" Dark ", .{
+                foreground: if is_dark { pal.brand_fg } else { th.quiet.foreground },
+                background: if is_dark { pal.brand_bg } else { pal.pill_bg },
+                bold: is_dark,
+            })
+            v.badge(" Light ", .{
+                foreground: if is_light_m { pal.brand_fg } else { th.quiet.foreground },
+                background: if is_light_m { pal.brand_bg } else { pal.pill_bg },
+                bold: is_light_m,
+            })
+            v.spacer(.Fill, .fixed(1))
+            v.text("Tab to switch", foreground: pal.pink, bold: true)
+        }
+        v.divider(foreground: th.border, border: .Single)
+
+        for i in start..end {
+            let ti = themes[i]
+            let is_cur = s.picker_cursor == i
+            let preview = build_palette(v.color_depth(), ti.id, is_l, Map.new())
+            let bg = if is_cur { th.selected } else { th.overlay }
+            let prefix = if is_cur { "▸" } else { " " }
+            v.indexed(i) { v =>
+                v.row_keyed("th_item", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1, align: .Center) { v =>
+                    v.text(prefix, width: .fixed(1), foreground: pal.pink, bold: is_cur)
+                    v.rich { v =>
+                        v.span("●", .{ foreground: preview.brand_bg, bold: true })
+                        v.span("●", .{ foreground: preview.pink, bold: true })
+                        v.span("●", .{ foreground: preview.mint, bold: true })
+                    }
+                    v.text(ti.label, width: .fixed(16), foreground: if is_cur { th.title.foreground } else { th.text.foreground }, bold: is_cur)
+                    v.text(ti.description, width: .Fill, foreground: th.quiet.foreground)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_confirm_delete(s: AppState, mut v: tui.View<Msg>) {
+    let targets = s.delete_targets()
+    let prompt = if targets.len() == 1 {
+        let (ns, name) = targets[0]
+        let loc = if ns.is_empty() { name } else { "$ns/$name" }
+        "Delete ${s.active_kind.api_resource.kind} '$loc'?\nPress y/Enter to confirm, or n/Esc to cancel."
+    } else {
+        "Delete ${targets.len()} marked ${s.active_kind.api_resource.kind}(s)?\nPress y/Enter to confirm, or n/Esc to cancel."
+    }
+    let mw = clamp_modal_width(v.width(), 52u16)
+    tui.kit.confirm_dialog(
+        mut v,
+        "confirm_del",
+        "Confirm Deletion",
+        prompt,
+        Msg.ConfirmDelete,
+        Msg.CancelOverlay,
+        .{ ok_label: "Delete", cancel_label: "Cancel", width: .fixed(mw) },
+    )
+}
+
+priv fn draw_help_overlay(pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let mw = clamp_modal_width(v.width(), 70u16)
+    tui.kit.modal(mut v, "help_modal", "🩸 bloody-k8s Keybindings (Esc or ? to close)", .{
+        width: .fixed(mw),
+        height: .Hug,
+        border: .Rounded,
+        border_color: th.border_focus,
+        backdrop: true,
+        trap_focus: true,
+    }) { v =>
+        let rows: Vec<(str, str)> = [
+            ("Navigation", "j/k  •  g/G top/end  •  H/M/L screen  •  Ctrl+D/U ½pg  •  Ctrl+F/B pg"),
+            ("Command", ":  Fuzzy palette (Ctrl+J/K/N/P move • Ctrl+W word • Ctrl+U clear)"),
+            ("Filter", "/  Live filter (Ctrl+W word • Ctrl+U clear) • Esc / Ctrl+[ clears"),
+            ("Namespaces", "n  Namespace picker  •  0  All namespaces"),
+            ("Contexts", "c  or :ctx  Switch Kubernetes context"),
+            ("Inspect", "y / Enter  Manifest  •  d  Describe  •  l  Pod/Workload logs  •  x  Secret decode"),
+            ("Copy", "C  Copy ns/name ref  •  K  Copy equivalent kubectl command"),
+            ("Detail/Logs", "s follow • c ctr • p prev • J json • / find • f mode • i case • n/N match • e/w/a lvl"),
+            ("Rollout", "o  Rollout restart (Deploy/Sts/Ds)  •  O  Deployment rollout history"),
+            ("Triage", "!  or :triage  Cluster-wide incident triage (Enter diagnoses, t jumps)"),
+            ("Relations", "R  or :rel  Resource Relations graph (Enter jumps to target)"),
+            ("Diff", "B  or :bookmark  Save baseline  •  D  or :diff  Snapshot diff"),
+            ("History", "Ctrl+O / Backspace  Jump back  •  Ctrl+I / >  Jump forward"),
+            ("View Pins", "1-9  Jump to pin  •  :pin [name]  •  :unpin <slot|name>  •  :pins"),
+            ("Themes", "T  Theme & Auto/Light/Dark picker (Tab cycles mode)"),
+            ("Diagnostics", "X  Deterministic Incident Diagnostics (root cause)"),
+            ("Bulk Select", "Space  Toggle mark   •  v  Clear marks"),
+            ("Columns", "w  Toggle wide columns •  :col add NAME PATH [type]"),
+            ("Sort", "s  Cycle sort column •  S  Flip sort direction"),
+            ("Mutations", "Ctrl+X / Del  Delete •  +/-  Scale •  t  Suspend •  a/A  Reconcile (+src)"),
+            ("Guardrail", "--readonly / :readonly  Blocks all mutating actions"),
+            ("General", "r  Refresh  •  ?  Help  •  q / Ctrl+C  Quit"),
+        ]
+        for i in 0u64..rows.len() {
+            let (cat, desc) = rows[i]
+            v.indexed(i) { v =>
+                v.row_keyed("help_row", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                    v.text(cat, width: .fixed(13), foreground: pal.pink, bold: true)
+                    v.text(desc, width: .Fill, foreground: th.text.foreground)
+                }
+            }
+        }
+    }
+}

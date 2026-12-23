@@ -1,0 +1,305 @@
+namespace bloody_k8s
+
+/// Classification of a resource change between a bookmarked baseline snapshot and the current view.
+@derive(std.Eq, std.Show, Copy)
+pub enum DiffChangeKind {
+    Added,
+    Removed,
+    Modified,
+}
+
+/// Compact prefix symbol for rendering a `DiffChangeKind` in diff tables.
+pub fn DiffChangeKind.symbol(k: DiffChangeKind) -> str {
+    match k {
+        DiffChangeKind.Added => "+",
+        DiffChangeKind.Removed => "-",
+        DiffChangeKind.Modified => "~",
+    }
+}
+
+/// Semantic visual tone for a `DiffChangeKind`.
+pub fn DiffChangeKind.tone(k: DiffChangeKind) -> CellTone {
+    match k {
+        DiffChangeKind.Added => CellTone.Ok,
+        DiffChangeKind.Removed => CellTone.Danger,
+        DiffChangeKind.Modified => CellTone.Warn,
+    }
+}
+
+/// One changed column cell within a modified resource row.
+@derive(std.Eq, std.Show)
+pub struct CellDiff {
+    pub column: str,
+    pub before: str,
+    pub after: str,
+}
+
+/// Diff entry for a single resource row (Added, Removed, or Modified).
+@derive(std.Eq, std.Show)
+pub struct RowDiff {
+    pub kind: DiffChangeKind,
+    pub r#namespace: str,
+    pub name: str,
+    pub summary: str,
+    pub cell_diffs: Vec<CellDiff>,
+}
+
+/// A named point-in-time snapshot saved as a diff baseline.
+@derive(std.Eq, std.Show)
+pub struct SnapshotBookmark {
+    pub label: str,
+    pub captured_at_secs: i64,
+    pub snapshot: DiskSnapshot,
+}
+
+/// Complete time-travel diff report comparing a `SnapshotBookmark` against a current `DiskSnapshot`.
+@derive(std.Eq, std.Show)
+pub struct SnapshotDiffReport {
+    pub baseline_label: str,
+    pub plural: str,
+    pub r#namespace: Option<str>,
+    pub added_count: u64,
+    pub removed_count: u64,
+    pub modified_count: u64,
+    pub unchanged_count: u64,
+    pub changes: Vec<RowDiff>,
+}
+
+priv fn row_key(r: DiskRow) -> str {
+    "${r.ns}/${r.name}"
+}
+
+priv fn is_ignored_diff_column(title: str) -> bool {
+    ascii_lower(title.trim()) == "age"
+}
+
+priv fn cell_at(cells: Vec<str>, idx: u64) -> str {
+    if idx < cells.len() {
+        cells[idx].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn find_col_index(titles: Vec<str>, target: str, hint: u64) -> Option<u64> {
+    if hint < titles.len() && titles[hint] == target {
+        return .Some(hint)
+    }
+    for i in 0u64..titles.len() {
+        if titles[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn diff_row_cells(
+    base_cols: Vec<str>,
+    cur_cols: Vec<str>,
+    base_row: DiskRow,
+    cur_row: DiskRow,
+) -> Vec<CellDiff> {
+    let diffs: Vec<CellDiff> = []
+    if !cur_cols.is_empty() {
+        for ci in 0u64..cur_cols.len() {
+            let col = cur_cols[ci]
+            if is_ignored_diff_column(col) {
+                continue
+            }
+            let after = cell_at(cur_row.cells, ci)
+            let before = if base_cols.is_empty() {
+                cell_at(base_row.cells, ci)
+            } else if find_col_index(base_cols, col, ci) is .Some(bi) {
+                cell_at(base_row.cells, bi)
+            } else {
+                ""
+            }
+            if before != after {
+                diffs.push(CellDiff {
+                    column: col.clone(),
+                    before,
+                    after,
+                })
+            }
+        }
+        if !base_cols.is_empty() && base_cols != cur_cols {
+            for bi in 0u64..base_cols.len() {
+                let col = base_cols[bi]
+                if is_ignored_diff_column(col) {
+                    continue
+                }
+                if find_col_index(cur_cols, col, bi) is .None {
+                    let before = cell_at(base_row.cells, bi)
+                    if !before.is_empty() {
+                        diffs.push(CellDiff {
+                            column: col.clone(),
+                            before,
+                            after: "",
+                        })
+                    }
+                }
+            }
+        }
+    } else {
+        let max_len = if base_row.cells.len() > cur_row.cells.len() {
+            base_row.cells.len()
+        } else {
+            cur_row.cells.len()
+        }
+        for i in 0u64..max_len {
+            let col = if i < base_cols.len() {
+                base_cols[i].clone()
+            } else {
+                "COL_${i}"
+            }
+            if is_ignored_diff_column(col) {
+                continue
+            }
+            let before = cell_at(base_row.cells, i)
+            let after = cell_at(cur_row.cells, i)
+            if before != after {
+                diffs.push(CellDiff {
+                    column: col,
+                    before,
+                    after,
+                })
+            }
+        }
+    }
+    diffs
+}
+
+priv fn format_cell_diffs_summary(diffs: Vec<CellDiff>) -> str {
+    let parts: Vec<str> = Vec.with_capacity(diffs.len())
+    for i in 0u64..diffs.len() {
+        let d = diffs[i]
+        let b = if d.before.is_empty() { "<empty>" } else { d.before }
+        let a = if d.after.is_empty() { "<empty>" } else { d.after }
+        parts.push("${d.column}: $b -> $a")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn change_kind_rank(k: DiffChangeKind) -> u8 {
+    match k {
+        DiffChangeKind.Removed => 0u8,
+        DiffChangeKind.Added => 1u8,
+        DiffChangeKind.Modified => 2u8,
+    }
+}
+
+/// Computes a deterministic time-travel diff between a bookmarked baseline and a current snapshot.
+/// Rows are matched by canonical `"$ns/$name"` key and noisy `"AGE"` column changes are ignored.
+pub fn compute_snapshot_diff(baseline: SnapshotBookmark, current: DiskSnapshot) -> SnapshotDiffReport {
+    let plural = if !current.plural.is_empty() {
+        current.plural.clone()
+    } else {
+        baseline.snapshot.plural.clone()
+    }
+
+    // Defense-in-depth: never diff Secret snapshots
+    let cur_p = ascii_lower(current.plural)
+    let base_p = ascii_lower(baseline.snapshot.plural)
+    if cur_p == "secrets" || base_p == "secrets" || cur_p.contains("secret") || base_p.contains("secret") {
+        return SnapshotDiffReport {
+            baseline_label: baseline.label.clone(),
+            plural,
+            r#namespace: current.ns.clone(),
+            added_count: 0u64,
+            removed_count: 0u64,
+            modified_count: 0u64,
+            unchanged_count: 0u64,
+            changes: [],
+        }
+    }
+
+    let base_idx: Map<str, u64> = Map.new()
+    for i in 0u64..baseline.snapshot.rows.len() {
+        base_idx.insert(row_key(baseline.snapshot.rows[i]), i)
+    }
+
+    let curr_idx: Map<str, u64> = Map.new()
+    for i in 0u64..current.rows.len() {
+        curr_idx.insert(row_key(current.rows[i]), i)
+    }
+
+    let added_count: u64 = 0
+    let removed_count: u64 = 0
+    let modified_count: u64 = 0
+    let unchanged_count: u64 = 0
+    let changes: Vec<RowDiff> = []
+
+    // Compare current rows against baseline (Added / Modified / Unchanged)
+    for i in 0u64..current.rows.len() {
+        let cur_row = current.rows[i]
+        let key = row_key(cur_row)
+        if base_idx.lookup(key) is .Some(bi) {
+            let base_row = baseline.snapshot.rows[bi]
+            let cell_diffs = diff_row_cells(baseline.snapshot.col_titles, current.col_titles, base_row, cur_row)
+            if cell_diffs.is_empty() {
+                unchanged_count += 1
+            } else {
+                modified_count += 1
+                let summary = format_cell_diffs_summary(cell_diffs)
+                changes.push(RowDiff {
+                    kind: DiffChangeKind.Modified,
+                    r#namespace: cur_row.ns.clone(),
+                    name: cur_row.name.clone(),
+                    summary,
+                    cell_diffs,
+                })
+            }
+        } else {
+            added_count += 1
+            changes.push(RowDiff {
+                kind: DiffChangeKind.Added,
+                r#namespace: cur_row.ns.clone(),
+                name: cur_row.name.clone(),
+                summary: "new resource",
+                cell_diffs: [],
+            })
+        }
+    }
+
+    // Identify rows present in baseline but absent from current (Removed)
+    for i in 0u64..baseline.snapshot.rows.len() {
+        let base_row = baseline.snapshot.rows[i]
+        let key = row_key(base_row)
+        if !curr_idx.contains(key) {
+            removed_count += 1
+            changes.push(RowDiff {
+                kind: DiffChangeKind.Removed,
+                r#namespace: base_row.ns.clone(),
+                name: base_row.name.clone(),
+                summary: "removed resource",
+                cell_diffs: [],
+            })
+        }
+    }
+
+    // Order changes: Removed, Added, Modified — then by namespace, then by name
+    changes.sort_by { a, b =>
+        let ko = change_kind_rank(a.kind).cmp(change_kind_rank(b.kind))
+        if !(ko is Ordering.Equal) {
+            ko
+        } else {
+            let no = a.r#namespace.cmp(b.r#namespace)
+            if !(no is Ordering.Equal) {
+                no
+            } else {
+                a.name.cmp(b.name)
+            }
+        }
+    }
+
+    SnapshotDiffReport {
+        baseline_label: baseline.label.clone(),
+        plural,
+        r#namespace: current.ns.clone(),
+        added_count,
+        removed_count,
+        modified_count,
+        unchanged_count,
+        changes,
+    }
+}

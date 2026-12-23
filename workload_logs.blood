@@ -1,0 +1,705 @@
+namespace bloody_k8s
+
+priv fn wl_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 0x61u8 && b <= 0x7Au8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wl_find_byte(s: str, target: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn wl_spaces(n: u64) -> str {
+    if n == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _i in 0u64..n {
+        out.push_byte(0x20u8)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wl_append_containers(spec: std.json.Value, field: str, mut out: Vec<str>) {
+    if spec.get_view(field) is .Some(cs) {
+        for i in 0u64..cs.len() {
+            if cs.at_view(i) is .Some(cv) {
+                if json_str(cv.clone(), "name") is .Some(cname) {
+                    if !cname.is_empty() && !out.contains(cname) {
+                        out.push(cname)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extracts regular container names from `spec.containers[*].name`, followed by
+/// `spec.initContainers[*].name` and `spec.ephemeralContainers[*].name`, deduplicated
+/// and preserving declaration order.
+pub fn extract_pod_containers(pod: kube.DynamicObject) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(spec) = parse_obj_field(pod, "spec") else {
+        return out
+    }
+    wl_append_containers(spec, "containers", mut out)
+    wl_append_containers(spec, "initContainers", mut out)
+    wl_append_containers(spec, "ephemeralContainers", mut out)
+    out
+}
+
+/// Returns whether a `ResourceKind` supports single-pod or multi-pod workload logs.
+pub fn kind_supports_workload_logs(k: ResourceKind) -> bool {
+    let g = k.api_resource.group
+    let kind = k.api_resource.kind
+    if g.is_empty() {
+        kind == "Pod" || kind == "Service"
+    } else if g == "apps" {
+        kind == "Deployment"
+            || kind == "StatefulSet"
+            || kind == "DaemonSet"
+            || kind == "ReplicaSet"
+    } else if g == "batch" {
+        kind == "Job"
+    } else {
+        false
+    }
+}
+
+/// Checks whether a flat selector JSON object matches `labels` (every key/value in `sel`
+/// must appear with the exact same value in `labels`).
+priv fn wl_selector_matches_labels(sel: std.json.Value, labels: Map<str, str>) -> bool {
+    let dec = try std.json.decode<Map<str, str>>(sel.encode())
+    let .Ok(smap) = dec else { return false }
+    let keys = smap.keys_view()
+    if keys.is_empty() {
+        return false
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(sv) = smap.get_view(k) else { return false }
+        let .Some(lv) = labels.get_view(k) else { return false }
+        if lv != sv {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks whether a Kubernetes `LabelSelector` (`matchLabels` and/or `matchExpressions`)
+/// matches `labels`. Requires at least one constraint and requires all present constraints
+/// to match.
+priv fn wl_label_selector_matches(sel: std.json.Value, labels: Map<str, str>) -> bool {
+    let has_constraint = false
+
+    if sel.get_view("matchLabels") is .Some(ml) {
+        let dec = try std.json.decode<Map<str, str>>(ml.encode())
+        if dec is .Ok(smap) {
+            let keys = smap.keys_view()
+            if !keys.is_empty() {
+                has_constraint = true
+                for i in 0u64..keys.len() {
+                    let k = keys[i]
+                    let .Some(sv) = smap.get_view(k) else { return false }
+                    let .Some(lv) = labels.get_view(k) else { return false }
+                    if lv != sv {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+
+    if sel.get_view("matchExpressions") is .Some(me) {
+        if me.len() > 0u64 {
+            has_constraint = true
+            for i in 0u64..me.len() {
+                let .Some(expr_v) = me.at_view(i) else { return false }
+                let expr = expr_v.clone()
+                let key = json_str(expr, "key") ?? ""
+                let op = json_str(expr, "operator") ?? ""
+                if key.is_empty() {
+                    return false
+                }
+                let lv_opt = labels.get_view(key)
+                if op == "Exists" {
+                    if lv_opt.is_none() {
+                        return false
+                    }
+                } else if op == "DoesNotExist" {
+                    if lv_opt.is_some() {
+                        return false
+                    }
+                } else if op == "In" || op == "NotIn" {
+                    let found = false
+                    if lv_opt is .Some(lv) {
+                        if expr.get_view("values") is .Some(vals) {
+                            for vi in 0u64..vals.len() {
+                                if vals.at_view(vi) is .Some(vv) {
+                                    if vv.as_str() is .Some(vs) {
+                                        if vs == lv {
+                                            found = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if op == "In" && !found {
+                        return false
+                    }
+                    if op == "NotIn" && found {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+
+    has_constraint
+}
+
+priv fn wl_push_unique_pod(mut out: Vec<(str, str)>, ns: str, name: str) {
+    for i in 0u64..out.len() {
+        let (ens, ename) = out[i]
+        if ens == ns && ename == name {
+            return
+        }
+    }
+    out.push((ns.clone(), name.clone()))
+}
+
+/// Resolves a `Pod`, `Deployment`, `StatefulSet`, `DaemonSet`, `ReplicaSet`, `Job`,
+/// or `Service` to all matching `(namespace, pod_name)` pairs in the same namespace,
+/// sorted by pod name.
+pub fn resolve_workload_pods(target: kube.DynamicObject, pods: Vec<kube.DynamicObject>) -> Vec<(str, str)> {
+    let kind = if target.types is .Some(tm) { tm.kind.clone() } else { "" }
+    let ns = (target.metadata.r#namespace ?? "").clone()
+    let name = (target.metadata.name ?? "").clone()
+
+    if kind == "Pod" {
+        if name.is_empty() {
+            return []
+        }
+        return [(ns, name)]
+    }
+
+    let .Some(spec) = parse_obj_field(target, "spec") else {
+        return []
+    }
+
+    let is_service = kind == "Service"
+    let is_workload = kind == "Deployment"
+        || kind == "StatefulSet"
+        || kind == "DaemonSet"
+        || kind == "ReplicaSet"
+        || kind == "Job"
+    if !is_service && !is_workload {
+        return []
+    }
+
+    let .Some(sel_val) = json_child(spec, "selector") else {
+        return []
+    }
+
+    let out: Vec<(str, str)> = []
+    for i in 0u64..pods.len() {
+        let pod = pods[i]
+        let pod_ns = pod.metadata.r#namespace ?? ""
+        let pod_name = pod.metadata.name ?? ""
+        if pod_ns == ns && !pod_name.is_empty() {
+            let matched = if is_service {
+                wl_selector_matches_labels(sel_val, pod.metadata.labels)
+            } else {
+                wl_label_selector_matches(sel_val, pod.metadata.labels)
+            }
+            if matched {
+                wl_push_unique_pod(mut out, pod_ns, pod_name)
+            }
+        }
+    }
+
+    out.sort_by { a, b =>
+        let (na, pa) = a
+        let (nb, pb) = b
+        let ord = pa.cmp(pb)
+        if ord is Ordering.Equal { na.cmp(nb) } else { ord }
+    }
+    out
+}
+
+priv fn wl_short_pod_label(pod_name: str) -> str {
+    let max_len = 24u64
+    if pod_name.len() <= max_len {
+        return pod_name.clone()
+    }
+    let start = pod_name.floor_char_boundary(pod_name.len() - max_len)
+    let tail: view str = pod_name[start..pod_name.len()]
+    tail.to_owned()
+}
+
+priv fn wl_parse_2_digits_at(s: str, at: u64) -> Option<i64> {
+    if at + 2u64 > s.len() {
+        return .None
+    }
+    let a = s.byte(at)
+    let b = s.byte(at + 1u64)
+    if a < 0x30u8 || a > 0x39u8 || b < 0x30u8 || b > 0x39u8 {
+        return .None
+    }
+    .Some(((a - 0x30u8).to_i64() * 10i64) + (b - 0x30u8).to_i64())
+}
+
+/// Parses an RFC3339 timestamp prefix at the start of a log line into `(epoch_secs, nanos)`.
+priv fn wl_parse_ts_prefix(line: str) -> Option<(i64, u64)> {
+    if line.len() < 19u64 {
+        return .None
+    }
+    if line.byte(4u64) != 0x2Du8 || line.byte(7u64) != 0x2Du8 {
+        return .None
+    }
+    let sep = line.byte(10u64)
+    if sep != 0x54u8 && sep != 0x74u8 && sep != 0x20u8 {
+        return .None
+    }
+    if line.byte(13u64) != 0x3Au8 || line.byte(16u64) != 0x3Au8 {
+        return .None
+    }
+    let pos = 19u64
+    let nanos = 0u64
+
+    if pos < line.len() && line.byte(pos) == 0x2Eu8 {
+        pos += 1u64
+        let digits = 0u64
+        let scale = 100000000u64
+        while pos < line.len() {
+            let b = line.byte(pos)
+            if b >= 0x30u8 && b <= 0x39u8 {
+                if digits < 9u64 {
+                    nanos += (b - 0x30u8).to_u64() * scale
+                    scale = scale / 10u64
+                }
+                digits += 1u64
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        if digits == 0u64 {
+            return .None
+        }
+    }
+
+    let ts_end = pos
+    if pos < line.len() {
+        let tz = line.byte(pos)
+        if tz == 0x5Au8 || tz == 0x7Au8 {
+            ts_end = pos + 1u64
+            if ts_end < line.len() && line.byte(ts_end) != 0x20u8 {
+                return .None
+            }
+        } else if tz == 0x20u8 {
+            ts_end = pos
+        } else if (tz == 0x2Bu8 || tz == 0x2Du8) && pos + 5u64 < line.len() && line.byte(pos + 3u64) == 0x3Au8 {
+            let _ = wl_parse_2_digits_at(line, pos + 1u64)?
+            let _ = wl_parse_2_digits_at(line, pos + 4u64)?
+            ts_end = pos + 6u64
+            if ts_end < line.len() && line.byte(ts_end) != 0x20u8 {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+
+    if !line.is_char_boundary(ts_end) {
+        return .None
+    }
+    let ts_view: view str = line[0u64..ts_end]
+    let secs = parse_rfc3339_secs(ts_view.to_owned())?
+    .Some((secs, nanos))
+}
+
+priv struct MergedLogEntry {
+    has_ts: bool,
+    ts_secs: i64,
+    ts_nanos: u64,
+    stream_idx: u64,
+    line_idx: u64,
+    formatted: str,
+}
+
+/// Merges multiple `(pod_name, lines)` log streams into a single `Vec<str>` with aligned
+/// `[pod-name]` prefixes, sorting by RFC3339 timestamp prefix when present and interleaving
+/// lines without timestamps.
+pub fn merge_pod_log_streams(streams: Vec<(str, Vec<str>)>) -> Vec<str> {
+    if streams.is_empty() {
+        return []
+    }
+
+    let labels: Vec<str> = []
+    let max_label_len = 0u64
+    for i in 0u64..streams.len() {
+        let (pod_name, _lines) = streams[i]
+        let lbl = wl_short_pod_label(pod_name)
+        if lbl.len() > max_label_len {
+            max_label_len = lbl.len()
+        }
+        labels.push(lbl)
+    }
+
+    let entries: Vec<MergedLogEntry> = []
+    for s_idx in 0u64..streams.len() {
+        let (_pod_name, lines) = streams[s_idx]
+        let lbl = labels[s_idx]
+        let pad = wl_spaces(max_label_len - lbl.len())
+        for l_idx in 0u64..lines.len() {
+            let line = lines[l_idx]
+            let formatted = "[$lbl]$pad $line"
+            if wl_parse_ts_prefix(line) is .Some((secs, nanos)) {
+                entries.push(MergedLogEntry {
+                    has_ts: true,
+                    ts_secs: secs,
+                    ts_nanos: nanos,
+                    stream_idx: s_idx,
+                    line_idx: l_idx,
+                    formatted,
+                })
+            } else {
+                entries.push(MergedLogEntry {
+                    has_ts: false,
+                    ts_secs: 0i64,
+                    ts_nanos: 0u64,
+                    stream_idx: s_idx,
+                    line_idx: l_idx,
+                    formatted,
+                })
+            }
+        }
+    }
+
+    entries.sort_by { a, b =>
+        if a.has_ts && !b.has_ts {
+            Ordering.Less
+        } else if !a.has_ts && b.has_ts {
+            Ordering.Greater
+        } else if a.has_ts && b.has_ts {
+            if a.ts_secs < b.ts_secs {
+                Ordering.Less
+            } else if a.ts_secs > b.ts_secs {
+                Ordering.Greater
+            } else if a.ts_nanos < b.ts_nanos {
+                Ordering.Less
+            } else if a.ts_nanos > b.ts_nanos {
+                Ordering.Greater
+            } else if a.stream_idx < b.stream_idx {
+                Ordering.Less
+            } else if a.stream_idx > b.stream_idx {
+                Ordering.Greater
+            } else if a.line_idx < b.line_idx {
+                Ordering.Less
+            } else if a.line_idx > b.line_idx {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        } else {
+            if a.line_idx < b.line_idx {
+                Ordering.Less
+            } else if a.line_idx > b.line_idx {
+                Ordering.Greater
+            } else if a.stream_idx < b.stream_idx {
+                Ordering.Less
+            } else if a.stream_idx > b.stream_idx {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+    }
+
+    let out: Vec<str> = []
+    for i in 0u64..entries.len() {
+        out.push(entries[i].formatted.clone())
+    }
+    out
+}
+
+/// Splits an optional `[pod-name] ` and/or RFC3339 timestamp prefix from a JSON log candidate.
+priv fn wl_split_pod_prefix(line: str) -> (str, str) {
+    let pos = 0u64
+    if line.len() > 3u64 && line.byte(0u64) == 0x5Bu8 {
+        if wl_find_byte(line, 0x5Du8) is .Some(close_idx) {
+            if close_idx > 1u64 && close_idx + 1u64 < line.len() && line.byte(close_idx + 1u64) == 0x20u8 {
+                let rest = close_idx + 1u64
+                while rest < line.len() && line.byte(rest) == 0x20u8 {
+                    rest += 1u64
+                }
+                pos = rest
+            }
+        }
+    }
+
+    if pos < line.len() && line.byte(pos) == 0x7Bu8 {
+        let pview: view str = line[0u64..pos]
+        let bview: view str = line[pos..line.len()]
+        return (pview.to_owned(), bview.to_owned().trim())
+    }
+
+    // Check for an optional RFC3339 timestamp prefix before `{`
+    if pos < line.len() {
+        let after_v: view str = line[pos..line.len()]
+        let after = after_v.to_owned()
+        if wl_parse_ts_prefix(after) is .Some(_) {
+            let ts_end = pos
+            while ts_end < line.len() && line.byte(ts_end) != 0x20u8 {
+                ts_end += 1u64
+            }
+            while ts_end < line.len() && line.byte(ts_end) == 0x20u8 {
+                ts_end += 1u64
+            }
+            if ts_end < line.len() && line.byte(ts_end) == 0x7Bu8 {
+                let pview: view str = line[0u64..ts_end]
+                let bview: view str = line[ts_end..line.len()]
+                return (pview.to_owned(), bview.to_owned().trim())
+            }
+        }
+    }
+
+    ("", line.trim())
+}
+
+/// Scans top-level object keys in original insertion order from a validated JSON object string.
+priv fn wl_extract_top_level_json_keys(s: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let n = s.len()
+    let i = 0u64
+    let depth = 0u64
+
+    while i < n {
+        let b = s.byte(i)
+        if b == 0x22u8 {
+            let start = i
+            i += 1u64
+            let esc = false
+            while i < n {
+                let cb = s.byte(i)
+                if esc {
+                    esc = false
+                } else if cb == 0x5Cu8 {
+                    esc = true
+                } else if cb == 0x22u8 {
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            let end = i
+            if depth == 1u64 {
+                let j = end
+                while j < n {
+                    let wb = s.byte(j)
+                    if wb == 0x20u8 || wb == 0x09u8 || wb == 0x0Au8 || wb == 0x0Du8 {
+                        j += 1u64
+                    } else {
+                        break
+                    }
+                }
+                if j < n && s.byte(j) == 0x3Au8 {
+                    let raw_tok: view str = s[start..end]
+                    let key_str = if (try std.json.Value.parse(raw_tok.to_owned())) is .Ok(kv) {
+                        kv.as_str() ?? ""
+                    } else {
+                        ""
+                    }
+                    if !key_str.is_empty() && !keys.contains(key_str) {
+                        keys.push(key_str)
+                    }
+                }
+            }
+        } else if b == 0x7Bu8 || b == 0x5Bu8 {
+            depth += 1u64
+            i += 1u64
+        } else if b == 0x7Du8 || b == 0x5Du8 {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    keys
+}
+
+priv fn wl_scalar_plain(v: std.json.Value) -> Option<str> {
+    if v.as_str() is .Some(s) {
+        let clean = s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+        return .Some(clean)
+    }
+    if v.as_i64() is .Some(n) {
+        return .Some("$n")
+    }
+    if v.as_f64() is .Some(f) {
+        return .Some("$f")
+    }
+    if v.as_bool() is .Some(b) {
+        return .Some(if b { "true" } else { "false" })
+    }
+    .None
+}
+
+priv fn wl_scalar_kv(v: std.json.Value) -> Option<str> {
+    if v.as_str() is .Some(s) {
+        let clean = s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+        if clean.is_empty() {
+            return .Some("\"\"")
+        }
+        if clean.contains(" ") || clean.contains("\"") || clean.contains("\t") {
+            let esc = clean.replace("\\", "\\\\").replace("\"", "\\\"")
+            return .Some("\"$esc\"")
+        }
+        return .Some(clean)
+    }
+    if v.as_i64() is .Some(n) {
+        return .Some("$n")
+    }
+    if v.as_f64() is .Some(f) {
+        return .Some("$f")
+    }
+    if v.as_bool() is .Some(b) {
+        return .Some(if b { "true" } else { "false" })
+    }
+    .Some(v.encode())
+}
+
+priv fn wl_is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn wl_compact_timestamp(raw: str) -> str {
+    if raw.len() >= 19u64
+        && raw.byte(4u64) == 0x2Du8
+        && raw.byte(7u64) == 0x2Du8
+        && (raw.byte(10u64) == 0x54u8 || raw.byte(10u64) == 0x20u8)
+        && raw.byte(13u64) == 0x3Au8
+        && raw.byte(16u64) == 0x3Au8
+        && wl_is_ascii_digit(raw.byte(11u64))
+        && wl_is_ascii_digit(raw.byte(12u64))
+        && wl_is_ascii_digit(raw.byte(14u64))
+        && wl_is_ascii_digit(raw.byte(15u64))
+        && wl_is_ascii_digit(raw.byte(17u64))
+        && wl_is_ascii_digit(raw.byte(18u64))
+        && raw.is_char_boundary(11u64)
+        && raw.is_char_boundary(19u64)
+    {
+        let tv: view str = raw[11u64..19u64]
+        return tv.to_owned()
+    }
+    raw.clone()
+}
+
+/// Pretty-formats a JSON structured log line (whole line `{...}` or prefixed with `[pod-name] `)
+/// into a crisp single-line representation like
+/// `[ERROR] 13:40:01 connection refused host=db-0 retries=3`.
+/// Non-JSON lines are returned unchanged.
+pub fn format_json_log_line(line: str) -> str {
+    let (prefix, candidate) = wl_split_pod_prefix(line)
+    if !candidate.starts_with("{") || !candidate.ends_with("}") {
+        return line.clone()
+    }
+
+    let parsed_res = try std.json.Value.parse(candidate)
+    let .Ok(obj) = parsed_res else {
+        return line.clone()
+    }
+
+    let keys = wl_extract_top_level_json_keys(candidate)
+    if keys.is_empty() {
+        return line.clone()
+    }
+
+    let level_opt: Option<str> = .None
+    let ts_opt: Option<str> = .None
+    let msg_opt: Option<str> = .None
+    let err_opt: Option<str> = .None
+    let extras: Vec<str> = []
+
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if obj.get_view(k) is .Some(v_view) {
+            let val = v_view.clone()
+            let low = ascii_lower(k)
+
+            if (low == "level" || low == "lvl" || low == "severity") && level_opt is .None {
+                if wl_scalar_plain(val) is .Some(s) {
+                    if !s.is_empty() {
+                        level_opt = .Some("[${wl_ascii_upper(s)}]")
+                    }
+                }
+            } else if (low == "ts" || low == "time" || low == "timestamp") && ts_opt is .None {
+                if wl_scalar_plain(val) is .Some(s) {
+                    if !s.is_empty() {
+                        ts_opt = .Some(wl_compact_timestamp(s))
+                    }
+                }
+            } else if (low == "msg" || low == "message") && msg_opt is .None {
+                if wl_scalar_plain(val) is .Some(s) {
+                    if !s.is_empty() {
+                        msg_opt = .Some(s)
+                    }
+                }
+            } else if (low == "error" || low == "err") && err_opt is .None {
+                if wl_scalar_kv(val) is .Some(s) {
+                    if !s.is_empty() && s != "\"\"" {
+                        err_opt = .Some("err=$s")
+                    }
+                }
+            } else {
+                if wl_scalar_kv(val) is .Some(s) {
+                    extras.push("$k=$s")
+                }
+            }
+        }
+    }
+
+    let parts: Vec<str> = []
+    if level_opt is .Some(lv) {
+        parts.push(lv.clone())
+    }
+    if ts_opt is .Some(ts) {
+        parts.push(ts.clone())
+    }
+    if msg_opt is .Some(m) {
+        parts.push(m.clone())
+    }
+    if err_opt is .Some(e) {
+        parts.push(e.clone())
+    }
+    for i in 0u64..extras.len() {
+        parts.push(extras[i].clone())
+    }
+
+    if parts.is_empty() {
+        return line.clone()
+    }
+
+    let formatted = std.text.join(parts, " ")
+    "${prefix}${formatted}"
+}

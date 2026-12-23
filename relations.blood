@@ -1,0 +1,1526 @@
+namespace bloody_k8s
+
+/// Semantic direction / category of a Kubernetes resource relationship.
+@derive(std.Eq, std.Show, Copy)
+pub enum RelationGroup {
+    Owners,
+    Owned,
+    Network,
+    References,
+}
+
+pub fn RelationGroup.title(g: RelationGroup) -> str {
+    match g {
+        RelationGroup.Owners => "▲ Owners & Placement",
+        RelationGroup.Owned => "▼ Owned & Managed",
+        RelationGroup.Network => "⇄ Network & Workload Links",
+        RelationGroup.References => "◆ Config, Storage & Identity",
+    }
+}
+
+pub fn RelationGroup.tone(g: RelationGroup) -> CellTone {
+    match g {
+        RelationGroup.Owners => CellTone.Accent,
+        RelationGroup.Owned => CellTone.Ok,
+        RelationGroup.Network => CellTone.Warn,
+        RelationGroup.References => CellTone.Normal,
+    }
+}
+
+/// One discovered link from the inspected resource to another Kubernetes resource.
+@derive(std.Eq, std.Show)
+pub struct RelationItem {
+    pub group: RelationGroup,
+    pub relation: str,
+    pub kind: str,
+    pub plural: str,
+    pub r#namespace: str,
+    pub name: str,
+    pub detail: str,
+    pub tone: CellTone,
+    pub depth: u64 = 1,
+    pub health_badge: str = "",
+}
+
+/// Complete relation graph for a selected Kubernetes resource.
+@derive(std.Eq, std.Show)
+pub struct ResourceRelations {
+    pub target_kind: str,
+    pub target_namespace: str,
+    pub target_name: str,
+    pub target_status: str,
+    pub target_tone: CellTone,
+    pub items: Vec<RelationItem>,
+    pub event_summary: Vec<str>,
+}
+
+priv fn kind_to_plural(catalog: Vec<ResourceKind>, kind: str) -> str {
+    if resolve_resource(catalog, kind) is .Some(rk) {
+        return rk.api_resource.plural.clone()
+    }
+    let low = ascii_lower(kind)
+    if low == "pod" { return "pods" }
+    if low == "deployment" { return "deployments" }
+    if low == "replicaset" { return "replicasets" }
+    if low == "statefulset" { return "statefulsets" }
+    if low == "daemonset" { return "daemonsets" }
+    if low == "job" { return "jobs" }
+    if low == "cronjob" { return "cronjobs" }
+    if low == "service" { return "services" }
+    if low == "ingress" { return "ingresses" }
+    if low == "configmap" { return "configmaps" }
+    if low == "secret" { return "secrets" }
+    if low == "node" { return "nodes" }
+    if low == "namespace" { return "namespaces" }
+    if low == "persistentvolumeclaim" { return "persistentvolumeclaims" }
+    if low == "serviceaccount" { return "serviceaccounts" }
+    if low == "kustomization" { return "kustomizations" }
+    if low == "helmrelease" { return "helmreleases" }
+    if low == "gitrepository" { return "gitrepositories" }
+    if low == "ocirepository" { return "ocirepositories" }
+    if low == "helmrepository" { return "helmrepositories" }
+    if low == "helmchart" { return "helmcharts" }
+    if low == "bucket" { return "buckets" }
+    if low == "release" { return "helm" }
+    "${low}s"
+}
+
+priv fn push_unique_rel(mut items: Vec<RelationItem>, item: RelationItem) {
+    for i in 0u64..items.len() {
+        let ex = items[i]
+        if ex.group == item.group
+            && ascii_lower(ex.kind) == ascii_lower(item.kind)
+            && ex.r#namespace == item.r#namespace
+            && ex.name == item.name
+            && ex.relation == item.relation
+        {
+            return
+        }
+    }
+    items.push(item.clone())
+}
+
+/// Checks whether a selector JSON object (e.g. `spec.selector` or `spec.selector.matchLabels`)
+/// matches `labels` (every key/value in `selector` must appear in `labels`).
+priv fn selector_matches_labels(sel: std.json.Value, labels: Map<str, str>) -> bool {
+    let dec = try std.json.decode<Map<str, str>>(sel.encode())
+    let .Ok(smap) = dec else { return false }
+    let keys = smap.keys_view()
+    if keys.is_empty() {
+        return false
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(sv) = smap.get_view(k) else { return false }
+        let .Some(lv) = labels.get_view(k) else { return false }
+        if lv != sv {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks if two objects share a primary workload label (`app`, `app.kubernetes.io/name`, `k8s-app`).
+priv fn shares_app_label(a: Map<str, str>, b: Map<str, str>) -> Option<str> {
+    let keys: Vec<str> = ["app", "app.kubernetes.io/name", "k8s-app"]
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if a.get_view(k) is .Some(av) && b.get_view(k) is .Some(bv) {
+            if !av.is_empty() && av == bv {
+                return .Some("$k=$av")
+            }
+        }
+    }
+    .None
+}
+
+/// Extracts ConfigMap, Secret, PVC, ServiceAccount, and Node references from a PodSpec JSON value.
+priv fn extract_pod_spec_refs(
+    catalog: Vec<ResourceKind>,
+    pod_spec: std.json.Value,
+    ns: str,
+    mut items: Vec<RelationItem>,
+) {
+    if json_str(pod_spec, "nodeName") is .Some(node_name) {
+        if !node_name.is_empty() {
+            push_unique_rel(mut items, RelationItem {
+                group: RelationGroup.Owners,
+                relation: "scheduled on",
+                kind: "Node",
+                plural: "nodes",
+                r#namespace: "",
+                name: node_name,
+                detail: "spec.nodeName",
+                tone: CellTone.Accent,
+            })
+        }
+    }
+
+    if json_str(pod_spec, "serviceAccountName") is .Some(sa) {
+        if !sa.is_empty() {
+            push_unique_rel(mut items, RelationItem {
+                group: RelationGroup.References,
+                relation: "runs as",
+                kind: "ServiceAccount",
+                plural: kind_to_plural(catalog, "ServiceAccount"),
+                r#namespace: ns.clone(),
+                name: sa,
+                detail: "spec.serviceAccountName",
+                tone: CellTone.Normal,
+            })
+        }
+    }
+
+    if pod_spec.get_view("imagePullSecrets") is .Some(ips) {
+        for i in 0u64..ips.len() {
+            if ips.at_view(i) is .Some(iv) {
+                if json_str(iv.clone(), "name") is .Some(sname) {
+                    if !sname.is_empty() {
+                        push_unique_rel(mut items, RelationItem {
+                            group: RelationGroup.References,
+                            relation: "imagePullSecret",
+                            kind: "Secret",
+                            plural: "secrets",
+                            r#namespace: ns.clone(),
+                            name: sname,
+                            detail: "spec.imagePullSecrets",
+                            tone: CellTone.Warn,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    if pod_spec.get_view("volumes") is .Some(vols) {
+        for i in 0u64..vols.len() {
+            if vols.at_view(i) is .Some(vv) {
+                let vol = vv.clone()
+                let vname = json_str(vol, "name") ?? "vol"
+                if vol.get_view("configMap") is .Some(cmv) {
+                    if json_str(cmv.clone(), "name") is .Some(cm_name) {
+                        if !cm_name.is_empty() {
+                            push_unique_rel(mut items, RelationItem {
+                                group: RelationGroup.References,
+                                relation: "mounts volume",
+                                kind: "ConfigMap",
+                                plural: "configmaps",
+                                r#namespace: ns.clone(),
+                                name: cm_name,
+                                detail: "volume:$vname",
+                                tone: CellTone.Normal,
+                            })
+                        }
+                    }
+                }
+                if vol.get_view("secret") is .Some(sv) {
+                    if json_str(sv.clone(), "secretName") is .Some(sec_name) {
+                        if !sec_name.is_empty() {
+                            push_unique_rel(mut items, RelationItem {
+                                group: RelationGroup.References,
+                                relation: "mounts secret",
+                                kind: "Secret",
+                                plural: "secrets",
+                                r#namespace: ns.clone(),
+                                name: sec_name,
+                                detail: "volume:$vname",
+                                tone: CellTone.Warn,
+                            })
+                        }
+                    }
+                }
+                if vol.get_view("persistentVolumeClaim") is .Some(pvcv) {
+                    if json_str(pvcv.clone(), "claimName") is .Some(pvc_name) {
+                        if !pvc_name.is_empty() {
+                            push_unique_rel(mut items, RelationItem {
+                                group: RelationGroup.References,
+                                relation: "mounts PVC",
+                                kind: "PersistentVolumeClaim",
+                                plural: "persistentvolumeclaims",
+                                r#namespace: ns.clone(),
+                                name: pvc_name,
+                                detail: "volume:$vname",
+                                tone: CellTone.Accent,
+                            })
+                        }
+                    }
+                }
+                if vol.get_view("projected") is .Some(proj) {
+                    if proj.get_view("sources") is .Some(sources) {
+                        for si in 0u64..sources.len() {
+                            if sources.at_view(si) is .Some(src_v) {
+                                let src = src_v.clone()
+                                if src.get_view("configMap") is .Some(cmv) {
+                                    if json_str(cmv.clone(), "name") is .Some(cm_name) {
+                                        if !cm_name.is_empty() {
+                                            push_unique_rel(mut items, RelationItem {
+                                                group: RelationGroup.References,
+                                                relation: "mounts volume",
+                                                kind: "ConfigMap",
+                                                plural: "configmaps",
+                                                r#namespace: ns.clone(),
+                                                name: cm_name,
+                                                detail: "projected:$vname",
+                                                tone: CellTone.Normal,
+                                            })
+                                        }
+                                    }
+                                }
+                                if src.get_view("secret") is .Some(sv) {
+                                    if json_str(sv.clone(), "name") is .Some(sec_name) {
+                                        if !sec_name.is_empty() {
+                                            push_unique_rel(mut items, RelationItem {
+                                                group: RelationGroup.References,
+                                                relation: "mounts secret",
+                                                kind: "Secret",
+                                                plural: "secrets",
+                                                r#namespace: ns.clone(),
+                                                name: sec_name,
+                                                detail: "projected:$vname",
+                                                tone: CellTone.Warn,
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Containers, initContainers, & ephemeralContainers envFrom / env valueFrom references
+    let container_keys: Vec<str> = ["containers", "initContainers", "ephemeralContainers"]
+    for ck in 0u64..container_keys.len() {
+        if pod_spec.get_view(container_keys[ck]) is .Some(cs) {
+            for i in 0u64..cs.len() {
+                if cs.at_view(i) is .Some(cv) {
+                    let c = cv.clone()
+                    let cname = json_str(c, "name") ?? "container"
+                    if c.get_view("envFrom") is .Some(ef) {
+                        for j in 0u64..ef.len() {
+                            if ef.at_view(j) is .Some(ev) {
+                                let e = ev.clone()
+                                if e.get_view("configMapRef") is .Some(cmr) {
+                                    if json_str(cmr.clone(), "name") is .Some(cm_name) {
+                                        if !cm_name.is_empty() {
+                                            push_unique_rel(mut items, RelationItem {
+                                                group: RelationGroup.References,
+                                                relation: "envFrom",
+                                                kind: "ConfigMap",
+                                                plural: "configmaps",
+                                                r#namespace: ns.clone(),
+                                                name: cm_name,
+                                                detail: "container:$cname",
+                                                tone: CellTone.Normal,
+                                            })
+                                        }
+                                    }
+                                }
+                                if e.get_view("secretRef") is .Some(sr) {
+                                    if json_str(sr.clone(), "name") is .Some(sec_name) {
+                                        if !sec_name.is_empty() {
+                                            push_unique_rel(mut items, RelationItem {
+                                                group: RelationGroup.References,
+                                                relation: "envFrom",
+                                                kind: "Secret",
+                                                plural: "secrets",
+                                                r#namespace: ns.clone(),
+                                                name: sec_name,
+                                                detail: "container:$cname",
+                                                tone: CellTone.Warn,
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if c.get_view("env") is .Some(envs) {
+                        for j in 0u64..envs.len() {
+                            if envs.at_view(j) is .Some(ev) {
+                                let e = ev.clone()
+                                let var_name = json_str(e, "name") ?? "ENV"
+                                if e.get_view("valueFrom") is .Some(vfv) {
+                                    let vf = vfv.clone()
+                                    if vf.get_view("configMapKeyRef") is .Some(cmkr) {
+                                        if json_str(cmkr.clone(), "name") is .Some(cm_name) {
+                                            if !cm_name.is_empty() {
+                                                push_unique_rel(mut items, RelationItem {
+                                                    group: RelationGroup.References,
+                                                    relation: "env key",
+                                                    kind: "ConfigMap",
+                                                    plural: "configmaps",
+                                                    r#namespace: ns.clone(),
+                                                    name: cm_name,
+                                                    detail: "$cname:$var_name",
+                                                    tone: CellTone.Normal,
+                                                })
+                                            }
+                                        }
+                                    }
+                                    if vf.get_view("secretKeyRef") is .Some(skr) {
+                                        if json_str(skr.clone(), "name") is .Some(sec_name) {
+                                            if !sec_name.is_empty() {
+                                                push_unique_rel(mut items, RelationItem {
+                                                    group: RelationGroup.References,
+                                                    relation: "env secret",
+                                                    kind: "Secret",
+                                                    plural: "secrets",
+                                                    r#namespace: ns.clone(),
+                                                    name: sec_name,
+                                                    detail: "$cname:$var_name",
+                                                    tone: CellTone.Warn,
+                                                })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Maps a resolved resource's health tone to a concise inline status badge.
+priv fn health_badge_for_tone(tone: CellTone, detail: str) -> str {
+    let _ = detail
+    match tone {
+        CellTone.Danger => "✖ FAIL",
+        CellTone.Warn => "▲ WARN",
+        CellTone.Accent => "◐ PROG",
+        CellTone.Ok => "● OK",
+        _ => "",
+    }
+}
+
+priv fn build_pool_index(pool: Vec<kube.DynamicObject>) -> Map<str, u64> {
+    let idx: Map<str, u64> = Map.new()
+    for i in 0u64..pool.len() {
+        let obj = pool[i]
+        let okind = if obj.types is .Some(tm) { ascii_lower(tm.kind) } else { "" }
+        let oname = obj.metadata.name ?? ""
+        let ons = obj.metadata.r#namespace ?? ""
+        if okind.is_empty() || oname.is_empty() {
+            continue
+        }
+        let exact_key = "$okind|$ons|$oname"
+        if !idx.contains(exact_key) {
+            idx.insert(exact_key, i)
+        }
+        if !ons.is_empty() {
+            let wild_key = "$okind||$oname"
+            if !idx.contains(wild_key) {
+                idx.insert(wild_key, i)
+            }
+        }
+    }
+    idx
+}
+
+priv fn find_in_pool_indexed(
+    pool: Vec<kube.DynamicObject>,
+    pool_idx: Map<str, u64>,
+    kind: str,
+    ns: str,
+    name: str,
+) -> Option<kube.DynamicObject> {
+    let want_kind = ascii_lower(kind)
+    let exact_key = "$want_kind|$ns|$name"
+    if pool_idx.lookup(exact_key) is .Some(i) {
+        return .Some(pool[i].clone())
+    }
+    if !ns.is_empty() {
+        let cluster_key = "$want_kind||$name"
+        if pool_idx.lookup(cluster_key) is .Some(i) {
+            let obj = pool[i]
+            if (obj.metadata.r#namespace ?? "").is_empty() {
+                return .Some(obj.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_rel_kind(
+    catalog: Vec<ResourceKind>,
+    plural: str,
+    kind: str,
+    obj: kube.DynamicObject,
+) -> ResourceKind {
+    if resolve_resource(catalog, plural) is .Some(rk) {
+        return rk
+    }
+    if resolve_resource(catalog, kind) is .Some(rk) {
+        return rk
+    }
+    let scope = if obj.metadata.r#namespace.is_some() {
+        kube.Scope.Namespaced
+    } else {
+        kube.Scope.Cluster
+    }
+    ResourceKind {
+        api_resource: kube.ApiResource.new("", "v1", kind, plural, scope),
+        singular: ascii_lower(kind),
+        short_names: [],
+        category: "crd",
+        is_crd: true,
+    }
+}
+
+priv fn enrich_item_health(
+    catalog: Vec<ResourceKind>,
+    pool: Vec<kube.DynamicObject>,
+    pool_idx: Map<str, u64>,
+    event_idx: Map<str, Vec<kube.DynamicObject>>,
+    move item: RelationItem,
+) -> RelationItem {
+    if find_in_pool_indexed(pool, pool_idx, item.kind, item.r#namespace, item.name) is .Some(resolved) {
+        let rk = resolve_rel_kind(catalog, item.plural, item.kind, resolved)
+        let rns = resolved.metadata.r#namespace.clone() ?? ""
+        let rname = resolved.metadata.name.clone() ?? item.name
+        let rel_events = lookup_indexed_events(event_idx, rk.api_resource.kind, rns, rname)
+        let diag = diagnose_object_with_related(resolved, rk, rel_events)
+        let htone = diag.health.tone()
+        let badge = health_badge_for_tone(htone, item.detail)
+        RelationItem {
+            group: item.group,
+            relation: item.relation,
+            kind: item.kind,
+            plural: item.plural,
+            r#namespace: item.r#namespace,
+            name: item.name,
+            detail: item.detail,
+            tone: htone,
+            depth: item.depth,
+            health_badge: badge,
+        }
+    } else {
+        item
+    }
+}
+
+priv fn push_unique_hop2(mut children: Vec<RelationItem>, child: RelationItem) {
+    for i in 0u64..children.len() {
+        let ex = children[i]
+        if ascii_lower(ex.kind) == ascii_lower(child.kind)
+            && ex.r#namespace == child.r#namespace
+            && ex.name == child.name
+        {
+            return
+        }
+    }
+    children.push(child.clone())
+}
+
+/// Discovers bounded (<= 4) depth-2 blast-radius children for a depth-1 parent relation.
+priv fn discover_hop2_children(
+    catalog: Vec<ResourceKind>,
+    low_root_kind: str,
+    parent: RelationItem,
+    pool: Vec<kube.DynamicObject>,
+    pool_idx: Map<str, u64>,
+) -> Vec<RelationItem> {
+    let _ = catalog
+    let children: Vec<RelationItem> = []
+    let pkind = ascii_lower(parent.kind)
+    let pns = parent.r#namespace
+
+    // Traffic path: Ingress -> Service (depth 1) -> matching Pods (depth 2)
+    if low_root_kind == "ingress" && pkind == "service" {
+        if find_in_pool_indexed(pool, pool_idx, "Service", pns, parent.name) is .Some(svc_obj) {
+            let svc_sel: Option<std.json.Value> = if parse_obj_field(svc_obj, "spec") is .Some(sspec) {
+                json_child(sspec, "selector")
+            } else {
+                .None
+            }
+            for i in 0u64..pool.len() {
+                let other = pool[i]
+                let okind = if other.types is .Some(tm) { ascii_lower(tm.kind) } else { "" }
+                if okind != "pod" {
+                    continue
+                }
+                let oname = (other.metadata.name ?? "").clone()
+                let ons = (other.metadata.r#namespace ?? "").clone()
+                if oname.is_empty() || (!pns.is_empty() && !ons.is_empty() && pns != ons) {
+                    continue
+                }
+                let matched = false
+                let match_detail = ""
+                if svc_sel is .Some(sel) {
+                    if selector_matches_labels(sel, other.metadata.labels) {
+                        matched = true
+                        match_detail = "selector match"
+                    }
+                } else {
+                    if shares_app_label(svc_obj.metadata.labels, other.metadata.labels) is .Some(lbl) {
+                        matched = true
+                        match_detail = "label $lbl"
+                    }
+                }
+                if matched {
+                    push_unique_hop2(mut children, RelationItem {
+                        group: parent.group,
+                        relation: "↳ pod",
+                        kind: "Pod",
+                        plural: "pods",
+                        r#namespace: ons,
+                        name: oname,
+                        detail: match_detail,
+                        tone: CellTone.Ok,
+                        depth: 2,
+                    })
+                }
+            }
+        }
+    }
+
+    // Traffic path: Service -> Pod (depth 1) -> Node (depth 2)
+    // Workload path: Deployment -> Pod (depth 1) -> Node (depth 2)
+    if (low_root_kind == "service" || low_root_kind == "deployment") && pkind == "pod" {
+        if find_in_pool_indexed(pool, pool_idx, "Pod", pns, parent.name) is .Some(pod_obj) {
+            if parse_obj_field(pod_obj, "spec") is .Some(pspec) {
+                if json_str(pspec, "nodeName") is .Some(node_name) {
+                    if !node_name.is_empty() {
+                        push_unique_hop2(mut children, RelationItem {
+                            group: parent.group,
+                            relation: "↳ node",
+                            kind: "Node",
+                            plural: "nodes",
+                            r#namespace: "",
+                            name: node_name,
+                            detail: "spec.nodeName",
+                            tone: CellTone.Accent,
+                            depth: 2,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Workload path: Deployment -> ReplicaSet (depth 1) -> Node (depth 2 via owned Pods)
+    if low_root_kind == "deployment" && pkind == "replicaset" {
+        let rs_uid = if find_in_pool_indexed(pool, pool_idx, "ReplicaSet", pns, parent.name) is .Some(rs_obj) {
+            (rs_obj.metadata.uid ?? "").clone()
+        } else {
+            ""
+        }
+        for i in 0u64..pool.len() {
+            let other = pool[i]
+            let okind = if other.types is .Some(tm) { ascii_lower(tm.kind) } else { "" }
+            if okind != "pod" {
+                continue
+            }
+            let oname = (other.metadata.name ?? "").clone()
+            let ons = (other.metadata.r#namespace ?? "").clone()
+            let same_ns = pns.is_empty() || ons.is_empty() || pns == ons
+            let owned_by_rs = for oi in 0u64..other.metadata.owner_references.len() {
+                let oref = other.metadata.owner_references[oi]
+                if (!rs_uid.is_empty() && oref.uid == rs_uid)
+                    || (ascii_lower(oref.kind) == "replicaset" && oref.name == parent.name && same_ns)
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if owned_by_rs {
+                if parse_obj_field(other, "spec") is .Some(pspec) {
+                    if json_str(pspec, "nodeName") is .Some(node_name) {
+                        if !node_name.is_empty() {
+                            push_unique_hop2(mut children, RelationItem {
+                                group: parent.group,
+                                relation: "↳ node",
+                                kind: "Node",
+                                plural: "nodes",
+                                r#namespace: "",
+                                name: node_name,
+                                detail: "via pod $oname",
+                                tone: CellTone.Accent,
+                                depth: 2,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // GitOps path: GitRepository / OCIRepository / HelmRepository -> Kustomization / HelmRelease (depth 1) -> Deployment (depth 2)
+    if (low_root_kind == "gitrepository" || low_root_kind == "ocirepository" || low_root_kind == "helmrepository")
+        && (pkind == "kustomization" || pkind == "helmrelease")
+    {
+        if pkind == "kustomization" {
+            if find_in_pool_indexed(pool, pool_idx, "Kustomization", pns, parent.name) is .Some(kobj) {
+                if parse_obj_field(kobj, "status") is .Some(sv) {
+                    if sv.get_view("inventory") is .Some(inv_v) {
+                        if inv_v.get_view("entries") is .Some(ent_v) {
+                            for ei in 0u64..ent_v.len() {
+                                if ent_v.at_view(ei) is .Some(ev) {
+                                    let id_str = json_str(ev.clone(), "id") ?? ""
+                                    let parts = id_str.split("_")
+                                    if parts.len() == 4 && ascii_lower(parts[3]) == "deployment" {
+                                        let ens = parts[0].clone()
+                                        let ename = parts[1].clone()
+                                        if !ename.is_empty() {
+                                            push_unique_hop2(mut children, RelationItem {
+                                                group: parent.group,
+                                                relation: "↳ workload",
+                                                kind: "Deployment",
+                                                plural: "deployments",
+                                                r#namespace: ens,
+                                                name: ename,
+                                                detail: "Flux inventory",
+                                                tone: CellTone.Ok,
+                                                depth: 2,
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0u64..pool.len() {
+            let other = pool[i]
+            let okind = if other.types is .Some(tm) { ascii_lower(tm.kind) } else { "" }
+            if okind != "deployment" {
+                continue
+            }
+            let oname = (other.metadata.name ?? "").clone()
+            let ons = (other.metadata.r#namespace ?? "").clone()
+            if oname.is_empty() {
+                continue
+            }
+            let managed = if pkind == "kustomization" {
+                let ks_name = other.metadata.labels.get_cloned("kustomize.toolkit.fluxcd.io/name") ?? ""
+                let ks_ns = other.metadata.labels.get_cloned("kustomize.toolkit.fluxcd.io/namespace") ?? "flux-system"
+                ks_name == parent.name && (pns.is_empty() || ks_ns == pns)
+            } else {
+                let hr_name = other.metadata.labels.get_cloned("helm.toolkit.fluxcd.io/name") ?? ""
+                let hr_ns = other.metadata.labels.get_cloned("helm.toolkit.fluxcd.io/namespace") ?? ons.clone()
+                let rel_name = other.metadata.annotations.get_cloned("meta.helm.sh/release-name") ?? ""
+                let rel_ns = other.metadata.annotations.get_cloned("meta.helm.sh/release-namespace") ?? ons.clone()
+                (hr_name == parent.name && (pns.is_empty() || hr_ns == pns))
+                    || (rel_name == parent.name && (pns.is_empty() || rel_ns == pns))
+            }
+            if managed {
+                push_unique_hop2(mut children, RelationItem {
+                    group: parent.group,
+                    relation: "↳ workload",
+                    kind: "Deployment",
+                    plural: "deployments",
+                    r#namespace: ons,
+                    name: oname,
+                    detail: "Flux workload",
+                    tone: CellTone.Ok,
+                    depth: 2,
+                })
+            }
+        }
+    }
+
+    // GitOps path: Kustomization -> Deployment (depth 1) -> matching Pods (depth 2)
+    if low_root_kind == "kustomization" && pkind == "deployment" {
+        if find_in_pool_indexed(pool, pool_idx, "Deployment", pns, parent.name) is .Some(dep_obj) {
+            let dep_ml: Option<std.json.Value> = if parse_obj_field(dep_obj, "spec") is .Some(dspec) {
+                if dspec.get_view("selector") is .Some(sel) {
+                    json_child(sel.clone(), "matchLabels")
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            for i in 0u64..pool.len() {
+                let other = pool[i]
+                let okind = if other.types is .Some(tm) { ascii_lower(tm.kind) } else { "" }
+                if okind != "pod" {
+                    continue
+                }
+                let oname = (other.metadata.name ?? "").clone()
+                let ons = (other.metadata.r#namespace ?? "").clone()
+                if oname.is_empty() || (!pns.is_empty() && !ons.is_empty() && pns != ons) {
+                    continue
+                }
+                let matched = false
+                let match_detail = ""
+                if dep_ml is .Some(ml) {
+                    if selector_matches_labels(ml, other.metadata.labels) {
+                        matched = true
+                        match_detail = "selector match"
+                    }
+                } else {
+                    if shares_app_label(dep_obj.metadata.labels, other.metadata.labels) is .Some(lbl) {
+                        matched = true
+                        match_detail = "label $lbl"
+                    }
+                }
+                if matched {
+                    push_unique_hop2(mut children, RelationItem {
+                        group: parent.group,
+                        relation: "↳ pod",
+                        kind: "Pod",
+                        plural: "pods",
+                        r#namespace: ons,
+                        name: oname,
+                        detail: match_detail,
+                        tone: CellTone.Ok,
+                        depth: 2,
+                    })
+                }
+            }
+        }
+    }
+
+    // Deterministic ordering and cap at 4 depth-2 children per parent
+    children.sort_by { a, b =>
+        let ko = a.kind.cmp(b.kind)
+        if !(ko is Ordering.Equal) { ko } else { a.name.cmp(b.name) }
+    }
+    if children.len() > 4u64 {
+        children.slice(0u64, 4u64)
+    } else {
+        children
+    }
+}
+
+/// Extracts the inner PodSpec JSON from a Pod or workload (`Deployment`, `StatefulSet`,
+/// `DaemonSet`, `ReplicaSet`, `Job`, `CronJob`).
+priv fn extract_workload_pod_spec(obj: kube.DynamicObject, low_kind: str) -> Option<std.json.Value> {
+    let .Some(spec) = parse_obj_field(obj, "spec") else { return .None }
+    if low_kind == "pod" {
+        return .Some(spec)
+    }
+    if low_kind == "deployment"
+        || low_kind == "statefulset"
+        || low_kind == "daemonset"
+        || low_kind == "replicaset"
+        || low_kind == "job"
+    {
+        if spec.get_view("template") is .Some(tmpl) {
+            return json_child(tmpl.clone(), "spec")
+        }
+        return .None
+    }
+    if low_kind == "cronjob" {
+        if spec.get_view("jobTemplate") is .Some(jt) {
+            if jt.get_view("spec") is .Some(jspec) {
+                if jspec.get_view("template") is .Some(tmpl) {
+                    return json_child(tmpl.clone(), "spec")
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Checks via structured PodSpec extraction whether `obj` references `(target_kind, target_name)`.
+priv fn workload_references_resource(
+    catalog: Vec<ResourceKind>,
+    obj: kube.DynamicObject,
+    low_okind: str,
+    ons: str,
+    low_target_kind: str,
+    target_name: str,
+) -> bool {
+    let .Some(pspec) = extract_workload_pod_spec(obj, low_okind) else {
+        return false
+    }
+    let refs: Vec<RelationItem> = []
+    extract_pod_spec_refs(catalog, pspec, ons, mut refs)
+    for i in 0u64..refs.len() {
+        if ascii_lower(refs[i].kind) == low_target_kind && refs[i].name == target_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_owned_rel(items: Vec<RelationItem>, kind: str, ns: str, name: str) -> bool {
+    let lk = ascii_lower(kind)
+    for i in 0u64..items.len() {
+        let ex = items[i]
+        if ex.group == RelationGroup.Owned
+            && ascii_lower(ex.kind) == lk
+            && ex.r#namespace == ns
+            && ex.name == name
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes the deterministic relation graph for `obj` using its metadata, spec,
+/// all known cluster objects (`pool`), and recent `events`.
+pub fn compute_relations(
+    catalog: Vec<ResourceKind>,
+    kind: ResourceKind,
+    obj: kube.DynamicObject,
+    pool: Vec<kube.DynamicObject>,
+    events: Vec<kube.DynamicObject>,
+) -> ResourceRelations {
+    let target_kind = kind.api_resource.kind.clone()
+    let target_ns = (obj.metadata.r#namespace ?? "").clone()
+    let target_name = (obj.metadata.name ?? "<unnamed>").clone()
+    let target_uid = (obj.metadata.uid ?? "").clone()
+    let low_kind = ascii_lower(target_kind)
+
+    let items: Vec<RelationItem> = []
+
+    // 1. Upstream: OwnerReferences
+    for i in 0u64..obj.metadata.owner_references.len() {
+        let oref = obj.metadata.owner_references[i]
+        let ctrl_tag = if oref.controller is .Some(true) { "controller" } else { "owner" }
+        push_unique_rel(mut items, RelationItem {
+            group: RelationGroup.Owners,
+            relation: "owned by",
+            kind: oref.kind.clone(),
+            plural: kind_to_plural(catalog, oref.kind),
+            r#namespace: target_ns.clone(),
+            name: oref.name.clone(),
+            detail: "$ctrl_tag (${oref.api_version})",
+            tone: CellTone.Accent,
+        })
+    }
+
+    // 2. Upstream: Namespace membership (for namespaced objects)
+    if !target_ns.is_empty() && low_kind != "namespace" {
+        push_unique_rel(mut items, RelationItem {
+            group: RelationGroup.Owners,
+            relation: "in namespace",
+            kind: "Namespace",
+            plural: "namespaces",
+            r#namespace: "",
+            name: target_ns.clone(),
+            detail: "namespace scope",
+            tone: CellTone.Quiet,
+        })
+    }
+
+    // 3. Upstream: GitOps ownership labels (Flux Kustomization / HelmRelease / Argo Application)
+    if obj.metadata.labels.get_cloned("kustomize.toolkit.fluxcd.io/name") is .Some(ks_name) {
+        let ks_ns = obj.metadata.labels.get_cloned("kustomize.toolkit.fluxcd.io/namespace") ?? "flux-system"
+        push_unique_rel(mut items, RelationItem {
+            group: RelationGroup.Owners,
+            relation: "reconciled by",
+            kind: "Kustomization",
+            plural: "kustomizations",
+            r#namespace: ks_ns,
+            name: ks_name,
+            detail: "Flux GitOps",
+            tone: CellTone.Accent,
+        })
+    }
+    if obj.metadata.labels.get_cloned("helm.toolkit.fluxcd.io/name") is .Some(hr_name) {
+        let hr_ns = obj.metadata.labels.get_cloned("helm.toolkit.fluxcd.io/namespace") ?? target_ns.clone()
+        push_unique_rel(mut items, RelationItem {
+            group: RelationGroup.Owners,
+            relation: "managed by",
+            kind: "HelmRelease",
+            plural: "helmreleases",
+            r#namespace: hr_ns,
+            name: hr_name,
+            detail: "Flux Helm",
+            tone: CellTone.Accent,
+        })
+    }
+    if obj.metadata.annotations.get_cloned("meta.helm.sh/release-name") is .Some(rel_name) {
+        let rel_ns = obj.metadata.annotations.get_cloned("meta.helm.sh/release-namespace") ?? target_ns.clone()
+        push_unique_rel(mut items, RelationItem {
+            group: RelationGroup.Owners,
+            relation: "deployed by",
+            kind: "Release",
+            plural: "helm",
+            r#namespace: rel_ns,
+            name: rel_name,
+            detail: "Helm v3",
+            tone: CellTone.Accent,
+        })
+    }
+    // 3b. Flux DAG upstream: spec.sourceRef, HelmRelease spec.chart.spec.sourceRef & spec.dependsOn
+    if low_kind == "kustomization" || low_kind == "helmrelease" {
+        if parse_obj_field(obj, "spec") is .Some(sp) {
+            if sp.get_view("sourceRef") is .Some(sr) {
+                let sk = json_str(sr.clone(), "kind") ?? "GitRepository"
+                let sn = json_str(sr.clone(), "name") ?? ""
+                let sns = json_str(sr.clone(), "namespace") ?? target_ns.clone()
+                if !sn.is_empty() {
+                    push_unique_rel(mut items, RelationItem {
+                        group: RelationGroup.References,
+                        relation: "source",
+                        kind: sk.clone(),
+                        plural: kind_to_plural(catalog, sk),
+                        r#namespace: sns,
+                        name: sn,
+                        detail: "Flux sourceRef",
+                        tone: CellTone.Accent,
+                    })
+                }
+            }
+            if low_kind == "helmrelease" {
+                if sp.get_view("chart") is .Some(chart_v) {
+                    if chart_v.get_view("spec") is .Some(cspec_v) {
+                        if cspec_v.get_view("sourceRef") is .Some(sr) {
+                            let sk = json_str(sr.clone(), "kind") ?? "HelmRepository"
+                            let sn = json_str(sr.clone(), "name") ?? ""
+                            let sns = json_str(sr.clone(), "namespace") ?? target_ns.clone()
+                            if !sn.is_empty() {
+                                push_unique_rel(mut items, RelationItem {
+                                    group: RelationGroup.References,
+                                    relation: "source",
+                                    kind: sk.clone(),
+                                    plural: kind_to_plural(catalog, sk),
+                                    r#namespace: sns,
+                                    name: sn,
+                                    detail: "Flux chart sourceRef",
+                                    tone: CellTone.Accent,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            if sp.get_view("dependsOn") is .Some(deps_v) {
+                for di in 0u64..deps_v.len() {
+                    if deps_v.at_view(di) is .Some(dv) {
+                        let dn = json_str(dv.clone(), "name") ?? ""
+                        let dns = json_str(dv.clone(), "namespace") ?? target_ns.clone()
+                        if !dn.is_empty() {
+                            push_unique_rel(mut items, RelationItem {
+                                group: RelationGroup.References,
+                                relation: "depends on",
+                                kind: kind.api_resource.kind.clone(),
+                                plural: kind.api_resource.plural.clone(),
+                                r#namespace: dns,
+                                name: dn,
+                                detail: "Flux dependsOn",
+                                tone: CellTone.Warn,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        // 3c. Flux Kustomization status.inventory.entries -> managed resources
+        if low_kind == "kustomization" {
+            if parse_obj_field(obj, "status") is .Some(sv) {
+                if sv.get_view("inventory") is .Some(inv_v) {
+                    if inv_v.get_view("entries") is .Some(ent_v) {
+                        for ei in 0u64..ent_v.len() {
+                            if ent_v.at_view(ei) is .Some(ev) {
+                                let id_str = json_str(ev.clone(), "id") ?? ""
+                                let parts = id_str.split("_")
+                                if parts.len() == 4 {
+                                    let ens = parts[0].clone()
+                                    let ename = parts[1].clone()
+                                    let ekind = parts[3].clone()
+                                    if !ename.is_empty() && !ekind.is_empty() {
+                                        push_unique_rel(mut items, RelationItem {
+                                            group: RelationGroup.Owned,
+                                            relation: "inventory",
+                                            kind: ekind.clone(),
+                                            plural: kind_to_plural(catalog, ekind),
+                                            r#namespace: ens,
+                                            name: ename,
+                                            detail: "Flux inventory",
+                                            tone: CellTone.Ok,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if obj.metadata.labels.get_cloned("argocd.argoproj.io/instance") is .Some(argo_name) {
+        push_unique_rel(mut items, RelationItem {
+            group: RelationGroup.Owners,
+            relation: "synced by",
+            kind: "Application",
+            plural: "applications",
+            r#namespace: "argocd",
+            name: argo_name,
+            detail: "Argo CD",
+            tone: CellTone.Accent,
+        })
+    }
+
+    // 4. Spec-derived references (Pod, Workload template, CronJob, Ingress)
+    if low_kind == "pod"
+        || low_kind == "deployment"
+        || low_kind == "statefulset"
+        || low_kind == "daemonset"
+        || low_kind == "replicaset"
+        || low_kind == "job"
+        || low_kind == "cronjob"
+    {
+        if extract_workload_pod_spec(obj, low_kind) is .Some(pspec) {
+            extract_pod_spec_refs(catalog, pspec, target_ns, mut items)
+        }
+    } else if low_kind == "ingress" {
+        if parse_obj_field(obj, "spec") is .Some(spec) {
+            if spec.get_view("rules") is .Some(rules) {
+                for ri in 0u64..rules.len() {
+                    if rules.at_view(ri) is .Some(rv) {
+                        let rule = rv.clone()
+                        let host = json_str(rule, "host") ?? "*"
+                        if rule.get_view("http") is .Some(http_v) {
+                            if http_v.get_view("paths") is .Some(paths) {
+                                for pi in 0u64..paths.len() {
+                                    if paths.at_view(pi) is .Some(pv) {
+                                        if pv.get_view("backend") is .Some(bv) {
+                                            if bv.get_view("service") is .Some(sv) {
+                                                if json_str(sv.clone(), "name") is .Some(svc_name) {
+                                                    push_unique_rel(mut items, RelationItem {
+                                                        group: RelationGroup.Network,
+                                                        relation: "routes to",
+                                                        kind: "Service",
+                                                        plural: "services",
+                                                        r#namespace: target_ns.clone(),
+                                                        name: svc_name,
+                                                        detail: "host:$host",
+                                                        tone: CellTone.Warn,
+                                                    })
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if spec.get_view("tls") is .Some(tls_list) {
+                for ti in 0u64..tls_list.len() {
+                    if tls_list.at_view(ti) is .Some(tv) {
+                        if json_str(tv.clone(), "secretName") is .Some(sname) {
+                            push_unique_rel(mut items, RelationItem {
+                                group: RelationGroup.References,
+                                relation: "TLS cert",
+                                kind: "Secret",
+                                plural: "secrets",
+                                r#namespace: target_ns.clone(),
+                                name: sname,
+                                detail: "spec.tls",
+                                tone: CellTone.Warn,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pre-parse target Service selector once for 5e
+    let target_svc_sel: Option<std.json.Value> = if low_kind == "service" {
+        if parse_obj_field(obj, "spec") is .Some(tspec) {
+            json_child(tspec, "selector")
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    // 5. Cross-object graph discovery over cached/demo cluster pool
+    for i in 0u64..pool.len() {
+        let other = pool[i]
+        let okind = if other.types is .Some(tm) { tm.kind.clone() } else { "" }
+        let low_okind = ascii_lower(okind)
+        let oname = (other.metadata.name ?? "").clone()
+        let ons = (other.metadata.r#namespace ?? "").clone()
+
+        if oname.is_empty() {
+            continue
+        }
+        // Skip self
+        if low_okind == low_kind && oname == target_name && ons == target_ns {
+            continue
+        }
+        let same_ns = target_ns.is_empty() || ons.is_empty() || target_ns == ons
+
+        // 5a. Reverse ownerReference (other is owned by target)
+        let owned_by_target = for oi in 0u64..other.metadata.owner_references.len() {
+            let oref = other.metadata.owner_references[oi]
+            if (!target_uid.is_empty() && oref.uid == target_uid)
+                || (ascii_lower(oref.kind) == low_kind && oref.name == target_name && same_ns)
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if owned_by_target {
+            push_unique_rel(mut items, RelationItem {
+                group: RelationGroup.Owned,
+                relation: "owns",
+                kind: okind.clone(),
+                plural: kind_to_plural(catalog, okind),
+                r#namespace: ons.clone(),
+                name: oname.clone(),
+                detail: "ownerReference",
+                tone: CellTone.Ok,
+            })
+        }
+
+        // 5b. Node -> Pods scheduled on this Node
+        if low_kind == "node" && low_okind == "pod" {
+            if parse_obj_field(other, "spec") is .Some(ospec) {
+                if (json_str(ospec, "nodeName") ?? "") == target_name {
+                    let phase = if parse_obj_field(other, "status") is .Some(ost) {
+                        json_str(ost, "phase") ?? "Unknown"
+                    } else {
+                        "Unknown"
+                    }
+                    push_unique_rel(mut items, RelationItem {
+                        group: RelationGroup.Owned,
+                        relation: "hosts pod",
+                        kind: "Pod",
+                        plural: "pods",
+                        r#namespace: ons.clone(),
+                        name: oname.clone(),
+                        detail: "phase:$phase",
+                        tone: if phase == "Running" { CellTone.Ok } else { CellTone.Warn },
+                    })
+                }
+            }
+        }
+
+        // 5c. Pod <-> Service (via spec.selector; fall back to shared app label only when selector is absent)
+        if low_kind == "pod" && low_okind == "service" && same_ns {
+            let matched = false
+            let match_detail = ""
+            let has_selector = false
+            if parse_obj_field(other, "spec") is .Some(ospec) {
+                if ospec.get_view("selector") is .Some(sel) {
+                    has_selector = true
+                    if selector_matches_labels(sel.clone(), obj.metadata.labels) {
+                        matched = true
+                        match_detail = "selector match"
+                    }
+                }
+            }
+            if !has_selector {
+                if shares_app_label(obj.metadata.labels, other.metadata.labels) is .Some(lbl) {
+                    matched = true
+                    match_detail = "label $lbl"
+                }
+            }
+            if matched {
+                push_unique_rel(mut items, RelationItem {
+                    group: RelationGroup.Network,
+                    relation: "exposed by",
+                    kind: "Service",
+                    plural: "services",
+                    r#namespace: ons.clone(),
+                    name: oname.clone(),
+                    detail: match_detail,
+                    tone: CellTone.Warn,
+                })
+            }
+        }
+
+        // 5d. Pod <-> Deployment/StatefulSet/DaemonSet (when ReplicaSet isn't in cache)
+        if low_kind == "pod" && (low_okind == "deployment" || low_okind == "statefulset" || low_okind == "daemonset") && same_ns {
+            if shares_app_label(obj.metadata.labels, other.metadata.labels) is .Some(lbl) {
+                push_unique_rel(mut items, RelationItem {
+                    group: RelationGroup.Owners,
+                    relation: "managed by",
+                    kind: okind.clone(),
+                    plural: kind_to_plural(catalog, okind),
+                    r#namespace: ons.clone(),
+                    name: oname.clone(),
+                    detail: "workload ($lbl)",
+                    tone: CellTone.Accent,
+                })
+            }
+        }
+
+        // 5e. Service -> Pods & Deployments it routes to (fall back to app label only when selector is absent)
+        if low_kind == "service" && (low_okind == "pod" || low_okind == "deployment") && same_ns {
+            let matched = false
+            let match_detail = ""
+            if target_svc_sel is .Some(sel) {
+                if selector_matches_labels(sel, other.metadata.labels) {
+                    matched = true
+                    match_detail = "selector match"
+                }
+            } else {
+                if shares_app_label(obj.metadata.labels, other.metadata.labels) is .Some(lbl) {
+                    matched = true
+                    match_detail = "label $lbl"
+                }
+            }
+            if matched {
+                push_unique_rel(mut items, RelationItem {
+                    group: RelationGroup.Network,
+                    relation: if low_okind == "pod" { "routes to pod" } else { "targets workload" },
+                    kind: okind.clone(),
+                    plural: kind_to_plural(catalog, okind),
+                    r#namespace: ons.clone(),
+                    name: oname.clone(),
+                    detail: match_detail,
+                    tone: CellTone.Ok,
+                })
+            }
+        }
+
+        // 5f. Deployment / StatefulSet / DaemonSet -> Pods & Services
+        if (low_kind == "deployment" || low_kind == "statefulset" || low_kind == "daemonset") && same_ns {
+            if low_okind == "pod" {
+                if shares_app_label(obj.metadata.labels, other.metadata.labels) is .Some(lbl) {
+                    push_unique_rel(mut items, RelationItem {
+                        group: RelationGroup.Owned,
+                        relation: "manages pod",
+                        kind: "Pod",
+                        plural: "pods",
+                        r#namespace: ons.clone(),
+                        name: oname.clone(),
+                        detail: lbl,
+                        tone: CellTone.Ok,
+                    })
+                }
+            } else if low_okind == "service" {
+                if shares_app_label(obj.metadata.labels, other.metadata.labels) is .Some(lbl) {
+                    push_unique_rel(mut items, RelationItem {
+                        group: RelationGroup.Network,
+                        relation: "exposed by",
+                        kind: "Service",
+                        plural: "services",
+                        r#namespace: ons.clone(),
+                        name: oname.clone(),
+                        detail: lbl,
+                        tone: CellTone.Warn,
+                    })
+                }
+            }
+        }
+
+        // 5g. ConfigMap / Secret -> Workloads referencing it (structured PodSpec extraction)
+        if (low_kind == "configmap" || low_kind == "secret")
+            && (low_okind == "pod"
+                || low_okind == "deployment"
+                || low_okind == "statefulset"
+                || low_okind == "daemonset"
+                || low_okind == "job"
+                || low_okind == "cronjob"
+                || low_okind == "replicaset")
+            && same_ns
+        {
+            if workload_references_resource(catalog, other, low_okind, ons, low_kind, target_name) {
+                push_unique_rel(mut items, RelationItem {
+                    group: RelationGroup.References,
+                    relation: "referenced by",
+                    kind: okind.clone(),
+                    plural: kind_to_plural(catalog, okind),
+                    r#namespace: ons.clone(),
+                    name: oname.clone(),
+                    detail: "spec reference",
+                    tone: CellTone.Ok,
+                })
+            }
+        }
+
+        // 5h. Namespace -> Workloads & Services inside this namespace
+        if low_kind == "namespace" && ons == target_name {
+            if low_okind == "deployment" || low_okind == "pod" || low_okind == "service" || low_okind == "kustomization" {
+                push_unique_rel(mut items, RelationItem {
+                    group: RelationGroup.Owned,
+                    relation: "contains",
+                    kind: okind.clone(),
+                    plural: kind_to_plural(catalog, okind),
+                    r#namespace: ons.clone(),
+                    name: oname.clone(),
+                    detail: "member",
+                    tone: CellTone.Normal,
+                })
+            }
+        }
+
+        // 5i. Flux Kustomization -> resources with matching flux name & namespace labels (deduped against inventory)
+        if low_kind == "kustomization" {
+            let ks_lbl = other.metadata.labels.get_cloned("kustomize.toolkit.fluxcd.io/name") ?? ""
+            let ks_ns = other.metadata.labels.get_cloned("kustomize.toolkit.fluxcd.io/namespace") ?? "flux-system"
+            if ks_lbl == target_name && (target_ns.is_empty() || ks_ns == target_ns) {
+                if !has_owned_rel(items, okind, ons, oname) {
+                    push_unique_rel(mut items, RelationItem {
+                        group: RelationGroup.Owned,
+                        relation: "reconciles",
+                        kind: okind.clone(),
+                        plural: kind_to_plural(catalog, okind),
+                        r#namespace: ons.clone(),
+                        name: oname.clone(),
+                        detail: "Flux inventory",
+                        tone: CellTone.Ok,
+                    })
+                }
+            }
+        }
+        // 5j. Flux reverse dependsOn ("blocks"), scoped by dependsOn[].namespace (default ons)
+        if (low_kind == "kustomization" || low_kind == "helmrelease") && low_okind == low_kind {
+            if parse_obj_field(other, "spec") is .Some(osp) {
+                if osp.get_view("dependsOn") is .Some(odeps_v) {
+                    for di in 0u64..odeps_v.len() {
+                        if odeps_v.at_view(di) is .Some(dv) {
+                            let dn = json_str(dv.clone(), "name") ?? ""
+                            let dns_ok = if json_str(dv.clone(), "namespace") is .Some(dns) {
+                                dns == target_ns
+                            } else {
+                                ons == target_ns
+                            }
+                            if dn == target_name && (target_ns.is_empty() || dns_ok) {
+                                push_unique_rel(mut items, RelationItem {
+                                    group: RelationGroup.Owned,
+                                    relation: "blocks",
+                                    kind: okind.clone(),
+                                    plural: kind_to_plural(catalog, okind),
+                                    r#namespace: ons.clone(),
+                                    name: oname.clone(),
+                                    detail: "downstream dependsOn",
+                                    tone: CellTone.Warn,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 5k. Flux Source -> downstream Kustomizations / HelmReleases referencing it (spec.sourceRef & spec.chart.spec.sourceRef)
+        if low_kind == "gitrepository" || low_kind == "ocirepository" || low_kind == "helmrepository" || low_kind == "helmchart" || low_kind == "bucket" {
+            if parse_obj_field(other, "spec") is .Some(osp) {
+                let refs_to_check: Vec<std.json.Value> = []
+                if osp.get_view("sourceRef") is .Some(sr) {
+                    refs_to_check.push(sr.to_owned())
+                }
+                if low_okind == "helmrelease" {
+                    if osp.get_view("chart") is .Some(cv) {
+                        if cv.get_view("spec") is .Some(cspec_v) {
+                            if cspec_v.get_view("sourceRef") is .Some(csr) {
+                                refs_to_check.push(csr.to_owned())
+                            }
+                        }
+                    }
+                }
+                for sri in 0u64..refs_to_check.len() {
+                    let sr = refs_to_check[sri]
+                    let sn = json_str(sr, "name") ?? ""
+                    let sk = ascii_lower(json_str(sr, "kind") ?? "")
+                    let sns_ok = if json_str(sr, "namespace") is .Some(sns) {
+                        sns == target_ns
+                    } else {
+                        ons == target_ns
+                    }
+                    if sn == target_name
+                        && (sk.is_empty() || sk == low_kind)
+                        && (target_ns.is_empty() || sns_ok)
+                    {
+                        push_unique_rel(mut items, RelationItem {
+                            group: RelationGroup.Owned,
+                            relation: "source for",
+                            kind: okind.clone(),
+                            plural: kind_to_plural(catalog, okind),
+                            r#namespace: ons.clone(),
+                            name: oname.clone(),
+                            detail: "Flux consumer",
+                            tone: CellTone.Accent,
+                        })
+                    }
+                }
+            }
+        }
+        // 5l. Native Helm Release -> managed resources with meta.helm.sh/release-name annotation
+        if low_kind == "release" {
+            let h_rel = other.metadata.annotations.get_cloned("meta.helm.sh/release-name") ?? ""
+            let h_ns = other.metadata.annotations.get_cloned("meta.helm.sh/release-namespace") ?? ons.clone()
+            if h_rel == target_name && (target_ns.is_empty() || h_ns == target_ns) {
+                push_unique_rel(mut items, RelationItem {
+                    group: RelationGroup.Owned,
+                    relation: "deploys",
+                    kind: okind.clone(),
+                    plural: kind_to_plural(catalog, okind),
+                    r#namespace: ons.clone(),
+                    name: oname.clone(),
+                    detail: "Helm v3",
+                    tone: CellTone.Ok,
+                })
+            }
+        }
+    }
+
+    // 6. Sort items by group order (Owners -> Owned -> Network -> References), then kind, then name
+    items.sort_by { a, b =>
+        let ga: u8 = match a.group {
+            RelationGroup.Owners => 0u8,
+            RelationGroup.Owned => 1u8,
+            RelationGroup.Network => 2u8,
+            RelationGroup.References => 3u8,
+        }
+        let gb: u8 = match b.group {
+            RelationGroup.Owners => 0u8,
+            RelationGroup.Owned => 1u8,
+            RelationGroup.Network => 2u8,
+            RelationGroup.References => 3u8,
+        }
+        let go = ga.cmp(gb)
+        if !(go is Ordering.Equal) {
+            go
+        } else {
+            let ko = a.kind.cmp(b.kind)
+            if !(ko is Ordering.Equal) { ko } else { a.name.cmp(b.name) }
+        }
+    }
+
+    // 6b. Pre-index pool and events, then enrich depth-1 items and expand 2-hop blast-radius chains
+    let pool_idx = build_pool_index(pool)
+    let event_idx = index_events_by_target(events)
+
+    let expanded: Vec<RelationItem> = []
+    for i in 0u64..items.len() {
+        let parent = enrich_item_health(catalog, pool, pool_idx, event_idx, items[i].clone())
+        expanded.push(parent.clone())
+        let hop2 = discover_hop2_children(catalog, low_kind, parent, pool, pool_idx)
+        for ci in 0u64..hop2.len() {
+            let child = enrich_item_health(catalog, pool, pool_idx, event_idx, hop2[ci].clone())
+            expanded.push(child)
+        }
+    }
+
+    // 7. Related cluster events summary
+    let related_evs = lookup_indexed_events(event_idx, target_kind, target_ns, target_name)
+    let event_summary: Vec<str> = []
+    for i in 0u64..related_evs.len() {
+        let ev = related_evs[i]
+        let ev_type = if parse_obj_field(ev, "type") is .Some(v) { v.as_str() ?? "Normal" } else { "Normal" }
+        let reason = if parse_obj_field(ev, "reason") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let msg = if parse_obj_field(ev, "message") is .Some(v) { v.as_str() ?? "" } else { "" }
+        event_summary.push("[$ev_type] $reason — $msg")
+    }
+
+    // Compute a crisp status badge for the center card
+    let diag = diagnose_object_with_related(obj, kind, related_evs)
+    let target_status = diag.health.label()
+    let target_tone = diag.health.tone()
+
+    ResourceRelations {
+        target_kind,
+        target_namespace: target_ns,
+        target_name,
+        target_status,
+        target_tone,
+        items: expanded,
+        event_summary,
+    }
+}

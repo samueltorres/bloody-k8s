@@ -1,0 +1,411 @@
+namespace bloody_k8s
+
+priv fn make_test_deploy(
+    ns: str,
+    name: str,
+    annotations: Vec<(str, str)>,
+    spec_json: str,
+    status_json: str,
+) -> kube.DynamicObject {
+    let ann: Map<str, str> = Map.new()
+    for i in 0u64..annotations.len() {
+        let (k, v) = annotations[i]
+        ann.insert(k.clone(), v.clone())
+    }
+    let data: Map<str, str> = Map.new()
+    data.insert("spec", spec_json.clone())
+    data.insert("status", status_json.clone())
+    kube.DynamicObject {
+        types: .Some(kube.TypeMeta { api_version: "apps/v1", kind: "Deployment" }),
+        metadata: kube.ObjectMeta {
+            name: .Some(name.clone()),
+            r#namespace: .Some(ns.clone()),
+            uid: .Some("deploy-$name"),
+            creation_timestamp: .Some("2026-12-20T00:00:00Z"),
+            annotations: ann,
+        },
+        data,
+    }
+}
+
+priv fn make_test_rs(
+    ns: str,
+    name: str,
+    owner_kind: str,
+    owner_name: str,
+    created: str,
+    annotations: Vec<(str, str)>,
+    spec_json: str,
+    status_json: str,
+) -> kube.DynamicObject {
+    let ann: Map<str, str> = Map.new()
+    for i in 0u64..annotations.len() {
+        let (k, v) = annotations[i]
+        ann.insert(k.clone(), v.clone())
+    }
+    let data: Map<str, str> = Map.new()
+    data.insert("spec", spec_json.clone())
+    data.insert("status", status_json.clone())
+    kube.DynamicObject {
+        types: .Some(kube.TypeMeta { api_version: "apps/v1", kind: "ReplicaSet" }),
+        metadata: kube.ObjectMeta {
+            name: .Some(name.clone()),
+            r#namespace: .Some(ns.clone()),
+            uid: .Some("rs-$name"),
+            creation_timestamp: .Some(created.clone()),
+            annotations: ann,
+            owner_references: [
+                kube.OwnerReference {
+                    api_version: "apps/v1",
+                    kind: owner_kind.clone(),
+                    name: owner_name.clone(),
+                    uid: "deploy-$owner_name",
+                    controller: .Some(true),
+                },
+            ],
+        },
+        data,
+    }
+}
+
+test "kind_supports_rollout_restart allows apps Deployment, StatefulSet, DaemonSet only" {
+    let cat = default_catalog()
+    let deploy = resolve_resource(cat, "deploy") ?? cat[0].clone()
+    let sts = resolve_resource(cat, "sts") ?? cat[0].clone()
+    let ds = resolve_resource(cat, "ds") ?? cat[0].clone()
+    let pod = resolve_resource(cat, "po") ?? cat[0].clone()
+    let svc = resolve_resource(cat, "svc") ?? cat[0].clone()
+    let rs = resolve_resource(cat, "rs") ?? cat[0].clone()
+
+    assert kind_supports_rollout_restart(deploy)
+    assert kind_supports_rollout_restart(sts)
+    assert kind_supports_rollout_restart(ds)
+    assert !kind_supports_rollout_restart(pod)
+    assert !kind_supports_rollout_restart(svc)
+    assert !kind_supports_rollout_restart(rs)
+
+    // Non-apps group with matching kind must return false
+    let fake_deploy = ResourceKind {
+        api_resource: kube.ApiResource.new("custom.io", "v1", "Deployment", "deployments", kube.Scope.Namespaced),
+        singular: "deployment",
+        short_names: [],
+        category: "crd",
+        is_crd: true,
+    }
+    assert !kind_supports_rollout_restart(fake_deploy)
+}
+
+test "build_rollout_restart_patch builds valid strategic merge JSON payload" {
+    let patch = build_rollout_restart_patch("2026-12-23T13:45:00Z")
+    assert patch == "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"kubectl.kubernetes.io/restartedAt\":\"2026-12-23T13:45:00Z\"}}}}}"
+
+    // Verify the payload parses cleanly as JSON and contains the restartedAt annotation
+    let parsed = try std.json.Value.parse(patch)
+    assert parsed is .Ok(_)
+    if parsed is .Ok(root) {
+        if root.get_view("spec") is .Some(sp) {
+            if sp.get_view("template") is .Some(tmpl) {
+                if tmpl.get_view("metadata") is .Some(meta) {
+                    if meta.get_view("annotations") is .Some(ann) {
+                        assert json_str(ann.clone(), "kubectl.kubernetes.io/restartedAt") == .Some("2026-12-23T13:45:00Z")
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "compute_rollout_history orders revisions descending, filters owners, extracts images, and marks current" {
+    let now_secs = parse_rfc3339_secs("2026-12-23T12:00:00Z") ?? 0i64
+
+    let deploy = make_test_deploy(
+        "payments",
+        "checkout-api",
+        [("deployment.kubernetes.io/revision", "3")],
+        "{\"replicas\":3,\"strategy\":{\"type\":\"RollingUpdate\"}}",
+        "{\"replicas\":3,\"updatedReplicas\":3,\"readyReplicas\":3,\"availableReplicas\":3,\"conditions\":[{\"type\":\"Available\",\"status\":\"True\"},{\"type\":\"Progressing\",\"status\":\"True\"}]}",
+    )
+
+    let rs1 = make_test_rs(
+        "payments",
+        "checkout-api-rev1",
+        "Deployment",
+        "checkout-api",
+        "2026-12-21T12:00:00Z",
+        [
+            ("deployment.kubernetes.io/revision", "1"),
+            ("kubernetes.io/change-cause", "initial release"),
+        ],
+        "{\"replicas\":0,\"template\":{\"spec\":{\"containers\":[{\"name\":\"api\",\"image\":\"ghcr.io/acme/checkout:v1.0.0\"}]}}}",
+        "{\"readyReplicas\":0}",
+    )
+
+    let rs3 = make_test_rs(
+        "payments",
+        "checkout-api-rev3",
+        "Deployment",
+        "checkout-api",
+        "2026-12-23T11:30:00Z",
+        [
+            ("deployment.kubernetes.io/revision", "3"),
+            ("kubernetes.io/change-cause", "bump to v1.2.0 with sidecar"),
+        ],
+        "{\"replicas\":3,\"template\":{\"spec\":{\"containers\":[{\"name\":\"api\",\"image\":\"ghcr.io/acme/checkout:v1.2.0\"},{\"name\":\"envoy\",\"image\":\"envoyproxy/envoy:v1.31.0\"}]}}}",
+        "{\"readyReplicas\":3}",
+    )
+
+    let rs2 = make_test_rs(
+        "payments",
+        "checkout-api-rev2",
+        "Deployment",
+        "checkout-api",
+        "2026-12-22T12:00:00Z",
+        [
+            ("deployment.kubernetes.io/revision", "2"),
+            ("kubernetes.io/change-cause", "hotfix timeout"),
+        ],
+        "{\"replicas\":0,\"template\":{\"spec\":{\"containers\":[{\"name\":\"api\",\"image\":\"ghcr.io/acme/checkout:v1.1.0\"}]}}}",
+        "{\"readyReplicas\":0}",
+    )
+
+    // Unrelated ReplicaSets that must be ignored (different deployment name, different namespace, non-Deployment owner)
+    let rs_other_deploy = make_test_rs(
+        "payments",
+        "billing-rev1",
+        "Deployment",
+        "billing",
+        "2026-12-23T10:00:00Z",
+        [("deployment.kubernetes.io/revision", "1")],
+        "{\"replicas\":1,\"template\":{\"spec\":{\"containers\":[{\"name\":\"billing\",\"image\":\"ghcr.io/acme/billing:v1\"}]}}}",
+        "{\"readyReplicas\":1}",
+    )
+    let rs_other_ns = make_test_rs(
+        "default",
+        "checkout-api-default-rev9",
+        "Deployment",
+        "checkout-api",
+        "2026-12-23T10:00:00Z",
+        [("deployment.kubernetes.io/revision", "9")],
+        "{\"replicas\":1,\"template\":{\"spec\":{\"containers\":[{\"name\":\"api\",\"image\":\"ghcr.io/acme/checkout:v9\"}]}}}",
+        "{\"readyReplicas\":1}",
+    )
+    let rs_other_kind = make_test_rs(
+        "payments",
+        "checkout-api-rollout-rev4",
+        "Rollout",
+        "checkout-api",
+        "2026-12-23T10:00:00Z",
+        [("deployment.kubernetes.io/revision", "4")],
+        "{\"replicas\":1,\"template\":{\"spec\":{\"containers\":[{\"name\":\"api\",\"image\":\"ghcr.io/acme/checkout:v4\"}]}}}",
+        "{\"readyReplicas\":1}",
+    )
+
+    let hist = compute_rollout_history(
+        deploy,
+        [rs1, rs_other_deploy, rs3, rs_other_ns, rs2, rs_other_kind],
+        now_secs,
+    )
+
+    assert hist.target_kind == "Deployment"
+    assert hist.target_namespace == "payments"
+    assert hist.target_name == "checkout-api"
+    assert hist.desired_replicas == 3
+    assert hist.updated_replicas == 3
+    assert hist.ready_replicas == 3
+    assert hist.available_replicas == 3
+    assert hist.strategy == "RollingUpdate"
+    assert !hist.paused
+    assert hist.status_text == "Complete"
+    assert hist.status_tone == CellTone.Ok
+
+    assert hist.revisions.len() == 3
+    assert hist.revisions[0].revision == 3
+    assert hist.revisions[0].rs_name == "checkout-api-rev3"
+    assert hist.revisions[0].r#namespace == "payments"
+    assert hist.revisions[0].is_current
+    assert hist.revisions[0].desired == 3
+    assert hist.revisions[0].ready == 3
+    assert hist.revisions[0].age == "30m"
+    assert hist.revisions[0].change_cause == "bump to v1.2.0 with sidecar"
+    assert hist.revisions[0].images.len() == 2
+    assert hist.revisions[0].images[0] == "ghcr.io/acme/checkout:v1.2.0"
+    assert hist.revisions[0].images[1] == "envoyproxy/envoy:v1.31.0"
+
+    assert hist.revisions[1].revision == 2
+    assert !hist.revisions[1].is_current
+    assert hist.revisions[1].age == "1d"
+    assert hist.revisions[1].change_cause == "hotfix timeout"
+    assert hist.revisions[1].images.len() == 1
+    assert hist.revisions[1].images[0] == "ghcr.io/acme/checkout:v1.1.0"
+
+    assert hist.revisions[2].revision == 1
+    assert !hist.revisions[2].is_current
+    assert hist.revisions[2].age == "2d"
+    assert hist.revisions[2].change_cause == "initial release"
+}
+
+test "compute_rollout_history detects current revision via deploy annotation fallback and paused/progressing/degraded states" {
+    let now_secs = parse_rfc3339_secs("2026-12-23T12:00:00Z") ?? 0i64
+
+    let rs1 = make_test_rs(
+        "default",
+        "web-rev1",
+        "Deployment",
+        "web",
+        "2026-12-23T11:00:00Z",
+        [("deployment.kubernetes.io/revision", "1")],
+        "{\"replicas\":2,\"template\":{\"spec\":{\"containers\":[{\"name\":\"web\",\"image\":\"nginx:1.26\"}]}}}",
+        "{\"readyReplicas\":2}",
+    )
+    let rs2 = make_test_rs(
+        "default",
+        "web-rev2",
+        "Deployment",
+        "web",
+        "2026-12-23T11:50:00Z",
+        [("deployment.kubernetes.io/revision", "2")],
+        "{\"replicas\":1,\"template\":{\"spec\":{\"containers\":[{\"name\":\"web\",\"image\":\"nginx:1.27\"}]}}}",
+        "{\"readyReplicas\":0}",
+    )
+
+    // 1. Paused deployment with explicit revision annotation pointing to rev 1 (e.g. during rollback)
+    let paused_deploy = make_test_deploy(
+        "default",
+        "web",
+        [("deployment.kubernetes.io/revision", "1")],
+        "{\"replicas\":3,\"paused\":true,\"strategy\":{\"type\":\"Recreate\"}}",
+        "{\"replicas\":3,\"updatedReplicas\":1,\"readyReplicas\":2,\"availableReplicas\":2}",
+    )
+    let paused_hist = compute_rollout_history(paused_deploy, [rs1.clone(), rs2.clone()], now_secs)
+    assert paused_hist.paused
+    assert paused_hist.strategy == "Recreate"
+    assert paused_hist.status_text == "Paused"
+    assert paused_hist.status_tone == CellTone.Warn
+    assert paused_hist.revisions.len() == 2
+    assert paused_hist.revisions[0].revision == 2
+    assert !paused_hist.revisions[0].is_current
+    assert paused_hist.revisions[1].revision == 1
+    assert paused_hist.revisions[1].is_current
+
+    // 2. Progressing deployment without deploy revision annotation -> highest revision (2) marked current
+    let prog_deploy = make_test_deploy(
+        "default",
+        "web",
+        [],
+        "{\"replicas\":3}",
+        "{\"replicas\":3,\"updatedReplicas\":1,\"readyReplicas\":2,\"availableReplicas\":2,\"conditions\":[{\"type\":\"Available\",\"status\":\"True\"},{\"type\":\"Progressing\",\"status\":\"True\",\"reason\":\"ReplicaSetUpdated\"}]}",
+    )
+    let prog_hist = compute_rollout_history(prog_deploy, [rs1.clone(), rs2.clone()], now_secs)
+    assert !prog_hist.paused
+    assert prog_hist.strategy == "RollingUpdate"
+    assert prog_hist.status_text == "Progressing"
+    assert prog_hist.status_tone == CellTone.Accent
+    assert prog_hist.revisions[0].revision == 2
+    assert prog_hist.revisions[0].is_current
+    assert !prog_hist.revisions[1].is_current
+
+    // 3. Degraded deployment (ProgressDeadlineExceeded)
+    let deg_deploy = make_test_deploy(
+        "default",
+        "web",
+        [("deployment.kubernetes.io/revision", "2")],
+        "{\"replicas\":3}",
+        "{\"replicas\":3,\"updatedReplicas\":2,\"readyReplicas\":1,\"availableReplicas\":1,\"conditions\":[{\"type\":\"Available\",\"status\":\"False\",\"reason\":\"MinimumReplicasUnavailable\"},{\"type\":\"Progressing\",\"status\":\"False\",\"reason\":\"ProgressDeadlineExceeded\"}]}",
+    )
+    let deg_hist = compute_rollout_history(deg_deploy, [rs1, rs2], now_secs)
+    assert deg_hist.status_text == "Degraded"
+    assert deg_hist.status_tone == CellTone.Danger
+}
+
+test "rollout fixes: JSON control escaping, UID check, observedGeneration, scale-down, initContainers, single current RS" {
+    let now_secs = parse_rfc3339_secs("2026-12-23T12:00:00Z") ?? 0i64
+
+    // 1. Control characters in build_rollout_restart_patch are JSON-escaped
+    let patch = build_rollout_restart_patch("2026-12-23T13:45:00Z\n\t\"bad\"")
+    let parsed = try std.json.Value.parse(patch)
+    assert parsed is .Ok(_)
+
+    // 2. observedGeneration < generation -> Progressing even when replicas look ready
+    let mut_gen_deploy = make_test_deploy(
+        "default",
+        "api",
+        [("deployment.kubernetes.io/revision", "2")],
+        "{\"replicas\":2}",
+        "{\"observedGeneration\":1,\"replicas\":2,\"updatedReplicas\":2,\"readyReplicas\":2,\"availableReplicas\":2,\"conditions\":[{\"type\":\"Available\",\"status\":\"True\"},{\"type\":\"Progressing\",\"status\":\"True\"}]}",
+    )
+    mut_gen_deploy.metadata.generation = .Some(2i64)
+    let gen_hist = compute_rollout_history(mut_gen_deploy, [], now_secs)
+    assert gen_hist.status_text == "Progressing"
+    assert gen_hist.status_tone == CellTone.Accent
+
+    // 3. desired == 0 && status.replicas > 0 -> Scaling down
+    let scale_down_deploy = make_test_deploy(
+        "default",
+        "api",
+        [],
+        "{\"replicas\":0}",
+        "{\"replicas\":2,\"updatedReplicas\":0,\"readyReplicas\":0,\"availableReplicas\":0}",
+    )
+    let sd_hist = compute_rollout_history(scale_down_deploy, [], now_secs)
+    assert sd_hist.status_text == "Scaling down"
+    assert sd_hist.status_tone == CellTone.Accent
+
+    // 4. UID mismatch rejected; initContainers included; only one RS marked is_current when duplicate revision exists
+    let deploy = make_test_deploy(
+        "default",
+        "api",
+        [("deployment.kubernetes.io/revision", "2")],
+        "{\"replicas\":1}",
+        "{\"replicas\":1,\"updatedReplicas\":1,\"readyReplicas\":1,\"availableReplicas\":1}",
+    )
+    let rs_a = make_test_rs(
+        "default",
+        "api-rev2-a",
+        "Deployment",
+        "api",
+        "2026-12-23T11:00:00Z",
+        [("deployment.kubernetes.io/revision", "2")],
+        "{\"replicas\":1,\"template\":{\"spec\":{\"containers\":[{\"name\":\"app\",\"image\":\"app:v2\"}],\"initContainers\":[{\"name\":\"init\",\"image\":\"busybox:1.36\"}]}}}",
+        "{\"readyReplicas\":1}",
+    )
+    let rs_b = make_test_rs(
+        "default",
+        "api-rev2-b",
+        "Deployment",
+        "api",
+        "2026-12-23T11:05:00Z",
+        [("deployment.kubernetes.io/revision", "2")],
+        "{\"replicas\":0,\"template\":{\"spec\":{\"containers\":[{\"name\":\"app\",\"image\":\"app:v2\"}]}}}",
+        "{\"readyReplicas\":0}",
+    )
+    let rs_wrong_uid = make_test_rs(
+        "default",
+        "api-stale-uid",
+        "Deployment",
+        "api",
+        "2026-12-23T10:00:00Z",
+        [("deployment.kubernetes.io/revision", "2")],
+        "{\"replicas\":0,\"template\":{\"spec\":{\"containers\":[{\"name\":\"app\",\"image\":\"app:v1\"}]}}}",
+        "{\"readyReplicas\":0}",
+    )
+    rs_wrong_uid.metadata.owner_references[0].uid = "deploy-old-uid"
+
+    let hist = compute_rollout_history(deploy, [rs_a, rs_b, rs_wrong_uid], now_secs)
+    assert hist.revisions.len() == 2
+    assert hist.revisions[0].images == ["app:v2", "busybox:1.36"]
+    let cur_count: u64 = 0
+    for i in 0u64..hist.revisions.len() {
+        if hist.revisions[i].is_current {
+            cur_count += 1
+        }
+    }
+    assert cur_count == 1
+}

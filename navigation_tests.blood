@@ -1,0 +1,186 @@
+namespace bloody_k8s
+
+priv fn make_loc(plural: str, ns: Option<str> = .None, filter: str = "") -> NavLocation {
+    NavLocation {
+        plural: plural.clone(),
+        r#namespace: ns.clone(),
+        selected_name: .None,
+        filter_query: filter.clone(),
+    }
+}
+
+test "NavHistory back and forward navigation preserves locations and clears forward on push" {
+    let h = NavHistory {}
+    assert !h.can_go_back()
+    assert !h.can_go_forward()
+
+    let loc_deploy = NavLocation {
+        plural: "deployments",
+        r#namespace: .Some("payments"),
+        selected_name: .Some(("payments", "checkout-api")),
+        filter_query: "checkout",
+    }
+    let loc_pods = make_loc("pods", .Some("payments"), "crash")
+    let loc_svc = make_loc("services", .Some("payments"))
+
+    // Empty back/forward return None without mutating stacks
+    assert h.go_back(loc_svc) is .None
+    assert h.go_forward(loc_svc) is .None
+    assert h.forward.is_empty()
+
+    h.push(loc_deploy)
+    h.push(loc_pods)
+    assert h.can_go_back()
+    assert !h.can_go_forward()
+    assert h.back.len() == 2u64
+
+    // Go back from svc -> pods
+    let b1 = h.go_back(loc_svc)
+    assert b1 == .Some(loc_pods.clone())
+    assert h.can_go_back()
+    assert h.can_go_forward()
+    assert h.forward.len() == 1u64
+    assert h.forward[0] == loc_svc
+
+    // Go back from pods -> deploy
+    let b2 = h.go_back(loc_pods)
+    assert b2 == .Some(loc_deploy.clone())
+    assert !h.can_go_back()
+    assert h.forward.len() == 2u64
+
+    // Go forward from deploy -> pods
+    let f1 = h.go_forward(loc_deploy)
+    assert f1 == .Some(loc_pods.clone())
+    assert h.can_go_back()
+    assert h.can_go_forward()
+
+    // Pushing a new location clears remaining forward stack
+    let loc_ing = make_loc("ingresses", .Some("payments"))
+    h.push(loc_ing)
+    assert !h.can_go_forward()
+    assert h.forward.is_empty()
+    assert h.back.len() == 2u64
+    assert h.back[1] == loc_ing
+}
+
+test "NavHistory deduplicates consecutive top entries and caps at max_entries" {
+    let h = NavHistory { max_entries: 3u64 }
+    let a = make_loc("nodes")
+    let b = make_loc("deployments", .Some("default"))
+    let c = make_loc("pods", .Some("default"))
+    let d = make_loc("services", .Some("default"))
+
+    h.push(a)
+    h.push(a)
+    assert h.back.len() == 1u64
+
+    // Same plural but different filter is NOT a duplicate
+    let a_filtered = make_loc("nodes", .None, "worker")
+    h.push(a_filtered)
+    assert h.back.len() == 2u64
+
+    h.push(b)
+    h.push(c)
+    h.push(d)
+    assert h.back.len() == 3u64
+    assert h.back[0] == b
+    assert h.back[1] == c
+    assert h.back[2] == d
+}
+
+test "NavLocation distinguishes colliding plurals by API group" {
+    let h = NavHistory {}
+    let loc_core = NavLocation {
+        plural: "certificates",
+        group: "certificates.k8s.io",
+        r#namespace: .None,
+        selected_name: .None,
+        filter_query: "",
+    }
+    let loc_cm = NavLocation {
+        plural: "certificates",
+        group: "cert-manager.io",
+        r#namespace: .None,
+        selected_name: .None,
+        filter_query: "",
+    }
+    assert loc_core != loc_cm
+    h.push(loc_core)
+    h.push(loc_cm)
+    assert h.back.len() == 2u64
+}
+
+test "NavHistory breadcrumb_label formats empty, short, and truncated trails" {
+    let h = NavHistory {}
+    assert h.breadcrumb_label("pods") == "pods"
+
+    h.push(make_loc("deploy"))
+    assert h.breadcrumb_label("pods") == "deploy › pods"
+
+    h.push(make_loc("pods"))
+    assert h.breadcrumb_label("svc") == "deploy › pods › svc"
+
+    // Only last 2 back entries + current are shown
+    h.push(make_loc("svc"))
+    assert h.breadcrumb_label("ing") == "pods › svc › ing"
+}
+
+test "ViewPin upsert, slot lookup, removal by slot and name, and JSON roundtrip" {
+    let pins: Vec<ViewPin> = []
+
+    let p1 = ViewPin {
+        name: "Prod Pods",
+        resource: "pods",
+        r#namespace: .Some("prod"),
+        filter: "crash",
+    }
+    let p2 = ViewPin {
+        name: "Flux KS",
+        resource: "kustomizations",
+        r#namespace: .None,
+        filter: "",
+    }
+    let p3 = ViewPin {
+        name: "Nodes",
+        resource: "nodes",
+        r#namespace: .None,
+        filter: "gpu",
+    }
+
+    assert upsert_view_pin(mut pins, p1, 2u64) == 1u64
+    assert upsert_view_pin(mut pins, p2, 2u64) == 2u64
+
+    // Full at max_pins = 2 returns 0
+    assert upsert_view_pin(mut pins, p3, 2u64) == 0u64
+    assert pins.len() == 2u64
+
+    // Case-insensitive update replaces existing slot in place even when full
+    let p1_updated = ViewPin {
+        name: "prod pods",
+        resource: "pods",
+        r#namespace: .Some("prod-eu"),
+        filter: "oom",
+    }
+    assert upsert_view_pin(mut pins, p1_updated, 2u64) == 1u64
+    assert pins.len() == 2u64
+    assert get_view_pin_by_slot(pins, 1u64) == .Some(p1_updated.clone())
+    assert get_view_pin_by_slot(pins, 2u64) == .Some(p2.clone())
+    assert get_view_pin_by_slot(pins, 0u64) is .None
+    assert get_view_pin_by_slot(pins, 3u64) is .None
+
+    // JSON roundtrip on Vec<ViewPin>
+    let encoded = std.json.encode(pins)
+    let decoded_res = try std.json.decode<Vec<ViewPin>>(encoded)
+    assert decoded_res is .Ok(dec) && dec == pins
+
+    // Remove by 1-based slot string
+    assert remove_view_pin(mut pins, "1")
+    assert pins.len() == 1u64
+    assert get_view_pin_by_slot(pins, 1u64) == .Some(p2.clone())
+
+    // Remove by name (case-insensitive)
+    assert !remove_view_pin(mut pins, "missing")
+    assert !remove_view_pin(mut pins, "9")
+    assert remove_view_pin(mut pins, "flux ks")
+    assert pins.is_empty()
+}

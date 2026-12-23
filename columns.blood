@@ -1,0 +1,1353 @@
+namespace bloody_k8s
+
+/// Semantic visual tone for a table cell, mapped to `tui.Theme` inks during rendering.
+@derive(std.Eq, std.Show, Copy)
+pub enum CellTone {
+    Normal,
+    Quiet,
+    Accent,
+    Ok,
+    Warn,
+    Danger,
+}
+
+/// One projected table row from the single generic `kube.DynamicObject` pipeline.
+@derive(std.Eq, std.Show)
+pub struct ResourceRow {
+    pub uid: str,
+    pub r#namespace: str,
+    pub name: str,
+    pub cells: Vec<str>,
+    pub tones: Vec<CellTone>,
+    pub sort_keys: Vec<SortKey> = [],
+    pub search_key: str,
+    pub obj_idx: u64,
+}
+
+/// Parses a `kube.DynamicObject` field (`"spec"`, `"status"`, `"data"`, etc.) into a `std.json.Value`.
+pub fn parse_obj_field(obj: kube.DynamicObject, key: str) -> Option<std.json.Value> {
+    if obj.data.get_view(key) is .Some(raw) {
+        let res = try std.json.Value.parse(raw)
+        if res is .Ok(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Looks up a string field on a JSON object value.
+pub fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(child) {
+        child.as_str()
+    } else {
+        .None
+    }
+}
+
+/// Looks up an i64 field on a JSON object value.
+pub fn json_i64(v: std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(child) {
+        child.as_i64()
+    } else {
+        .None
+    }
+}
+
+/// Looks up a bool field on a JSON object value.
+pub fn json_bool(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(child) {
+        child.as_bool()
+    } else {
+        .None
+    }
+}
+
+/// Looks up a nested JSON object/list value by key (cloned).
+pub fn json_child(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(child) {
+        .Some(child.to_owned())
+    } else {
+        .None
+    }
+}
+
+/// Formats a compact age string from an RFC3339 `creationTimestamp` relative to `now_secs`.
+/// Falls back to the date prefix if `now_secs == 0` or the timestamp cannot be parsed.
+pub fn format_age(ts: Option<str>, now_secs: i64) -> str {
+    let .Some(raw) = ts else { return "-" }
+    if raw.is_empty() {
+        return "-"
+    }
+    if now_secs <= 0 {
+        // Offline / deterministic test mode: show compact date/time or "<ts>"
+        if raw.len() >= 10 {
+            let end = raw.floor_char_boundary(10u64)
+            let d: view str = raw[0..end]
+            return d.to_owned()
+        }
+        return raw.clone()
+    }
+    let parsed = parse_rfc3339_secs(raw)
+    let .Some(created) = parsed else {
+        return raw.clone()
+    }
+    let diff = if now_secs > created { now_secs - created } else { 0i64 }
+    if diff < 60 {
+        "${diff}s"
+    } else if diff < 3600 {
+        "${diff / 60}m"
+    } else if diff < 86400 {
+        let h = diff / 3600
+        let m = (diff % 3600) / 60
+        if h < 12 && m > 0 { "${h}h${m}m" } else { "${h}h" }
+    } else {
+        let d = diff / 86400
+        let h = (diff % 86400) / 3600
+        if d < 7 && h > 0 { "${d}d${h}h" } else { "${d}d" }
+    }
+}
+
+priv fn parse_2_digits(s: str, at: u64) -> Option<i64> {
+    if at + 2 > s.len() { return .None }
+    let a = s.byte(at)
+    let b = s.byte(at + 1)
+    if a < 0x30 || a > 0x39 || b < 0x30 || b > 0x39 { return .None }
+    .Some(((a - 0x30).to_i64() * 10) + (b - 0x30).to_i64())
+}
+
+priv fn parse_4_digits(s: str, at: u64) -> Option<i64> {
+    let hi = parse_2_digits(s, at)?
+    let lo = parse_2_digits(s, at + 2)?
+    .Some(hi * 100 + lo)
+}
+
+/// RFC3339 parser (`YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)`) returning Unix epoch seconds.
+pub fn parse_rfc3339_secs(s: str) -> Option<i64> {
+    if s.len() < 19 { return .None }
+    if s.byte(4) != 0x2Du8 || s.byte(7) != 0x2Du8 { return .None }
+    let sep = s.byte(10)
+    if sep != 0x54u8 && sep != 0x74u8 && sep != 0x20u8 { return .None }
+    if s.byte(13) != 0x3Au8 || s.byte(16) != 0x3Au8 { return .None }
+
+    let year = parse_4_digits(s, 0)?
+    let month = parse_2_digits(s, 5)?
+    let day = parse_2_digits(s, 8)?
+    let hour = parse_2_digits(s, 11)?
+    let min = parse_2_digits(s, 14)?
+    let sec = parse_2_digits(s, 17)?
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    if hour > 23 || min > 59 || sec > 60 { return .None }
+
+    // Skip optional fractional seconds `.123456`
+    let pos = 19u64
+    if pos < s.len() && s.byte(pos) == 0x2Eu8 {
+        pos += 1
+        let frac_start = pos
+        while pos < s.len() && s.byte(pos) >= 0x30u8 && s.byte(pos) <= 0x39u8 {
+            pos += 1
+        }
+        if pos == frac_start { return .None }
+    }
+
+    // Parse optional trailing timezone (`Z`, `z`, `+HH:MM`, `-HH:MM`)
+    let tz_offset_secs = 0i64
+    if pos < s.len() {
+        let tb = s.byte(pos)
+        if tb == 0x5Au8 || tb == 0x7Au8 {
+            if pos + 1 != s.len() { return .None }
+        } else if tb == 0x2Bu8 || tb == 0x2Du8 {
+            if pos + 6 != s.len() { return .None }
+            if s.byte(pos + 3) != 0x3Au8 { return .None }
+            let tz_h = parse_2_digits(s, pos + 1)?
+            let tz_m = parse_2_digits(s, pos + 4)?
+            if tz_h > 23 || tz_m > 59 { return .None }
+            let mag = tz_h * 3600 + tz_m * 60
+            tz_offset_secs = if tb == 0x2Bu8 { mag } else { -mag }
+        } else {
+            return .None
+        }
+    }
+
+    // Howard Hinnant civil-from-days inverse
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    .Some(days * 86400 + hour * 3600 + min * 60 + sec - tz_offset_secs)
+}
+
+/// Classifies a Kubernetes status string into a semantic `CellTone`.
+pub fn tone_for_status(status: str) -> CellTone {
+    let s = ascii_lower(status)
+    if s == "running" || s == "ready" || s == "active" || s == "succeeded" || s == "complete" || s == "completed" || s == "bound" || s == "synced" || s == "normal" || s == "healthy" {
+        CellTone.Ok
+    } else if s.contains("crash") || s.contains("err") || s.contains("fail") || s.contains("oom") || s.contains("backoff") || s.contains("notready") || s.contains("evict") || s.contains("invalid") {
+        CellTone.Danger
+    } else if s.contains("pend") || s.contains("init") || s.contains("creat") || s.contains("terminat") || s.contains("warn") || s.contains("suspend") || s.contains("degrad") || s.contains("unknown") {
+        CellTone.Warn
+    } else {
+        CellTone.Normal
+    }
+}
+
+/// Extracts `(ready_str, ready_count, status_str, restarts_str, restarts_num, ip_str, node_str)` from a Pod `DynamicObject`.
+priv fn pod_columns(obj: kube.DynamicObject) -> (str, i64, str, str, i64, str, str) {
+    let status_opt = parse_obj_field(obj, "status")
+    let spec_opt = parse_obj_field(obj, "spec")
+
+    let node = if spec_opt is .Some(sp) { json_str(sp, "nodeName") ?? "<none>" } else { "<none>" }
+    let phase = if status_opt is .Some(st) { json_str(st, "phase") ?? "Unknown" } else { "Unknown" }
+    let pod_ip = if status_opt is .Some(st) { json_str(st, "podIP") ?? "<none>" } else { "<none>" }
+
+    let total_containers = 0u64
+    if spec_opt is .Some(sp) {
+        if sp.get_view("containers") is .Some(cs) {
+            total_containers = cs.len()
+        }
+    }
+
+    let ready_count = 0u64
+    let restarts = 0i64
+    let reason_override: Option<str> = .None
+
+    if status_opt is .Some(st) {
+        if st.get_view("initContainerStatuses") is .Some(ics) {
+            for i in 0u64..ics.len() {
+                if ics.at_view(i) is .Some(cs) {
+                    if cs.get_view("state") is .Some(state) {
+                        if state.get_view("waiting") is .Some(w) {
+                            if json_str(w.clone(), "reason") is .Some(r) {
+                                if r != "PodInitializing" {
+                                    reason_override = .Some("Init:$r")
+                                }
+                            }
+                        } else if state.get_view("terminated") is .Some(t) {
+                            let code = json_i64(t.clone(), "exitCode") ?? 0
+                            if code != 0 {
+                                let r = json_str(t.clone(), "reason") ?? "Error"
+                                reason_override = .Some("Init:$r")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if st.get_view("containerStatuses") is .Some(css) {
+            if css.len() > total_containers {
+                total_containers = css.len()
+            }
+            for i in 0u64..css.len() {
+                if css.at_view(i) is .Some(cs) {
+                    if json_bool(cs.clone(), "ready") ?? false {
+                        ready_count += 1
+                    }
+                    restarts += json_i64(cs.clone(), "restartCount") ?? 0
+                    if cs.get_view("state") is .Some(state) {
+                        if state.get_view("waiting") is .Some(w) {
+                            if json_str(w.clone(), "reason") is .Some(r) {
+                                reason_override = .Some(r)
+                            }
+                        } else if state.get_view("terminated") is .Some(t) {
+                            if json_str(t.clone(), "reason") is .Some(r) {
+                                if r != "Completed" || reason_override.is_none() {
+                                    reason_override = .Some(r)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let eff_status = if obj.metadata.deletion_timestamp.is_some() {
+        "Terminating"
+    } else if reason_override is .Some(r) {
+        r
+    } else {
+        phase
+    }
+
+    ("$ready_count/$total_containers", ready_count.to_i64(), eff_status, "$restarts", restarts, pod_ip, node)
+}
+
+/// Extracts `(status, message)` from a `status.conditions` array looking for a condition type.
+pub fn find_condition_status(status: std.json.Value, cond_type: str) -> Option<(str, str, str)> {
+    let .Some(conds) = status.get_view("conditions") else { return .None }
+    for i in 0u64..conds.len() {
+        if conds.at_view(i) is .Some(c) {
+            let cv = c.clone()
+            if json_str(cv, "type") is .Some(t) {
+                if t == cond_type {
+                    let st = json_str(cv, "status") ?? "Unknown"
+                    let reason = json_str(cv, "reason") ?? ""
+                    let msg = json_str(cv, "message") ?? ""
+                    return .Some((st, reason, msg))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Shortens a Flux revision string like `main@sha1:9f82c1a4b3...` -> `main@9f82c1a`.
+pub fn short_flux_revision(rev: str) -> str {
+    let r = rev.trim()
+    if r.is_empty() {
+        return ""
+    }
+    if r.contains("@sha1:") {
+        let parts = r.split("@sha1:")
+        if parts.len() == 2 {
+            let sha = parts[1]
+            let end = if sha.len() > 7 { sha.floor_char_boundary(7u64) } else { sha.len() }
+            let short_sha: view str = sha[0..end]
+            return "${parts[0]}@$short_sha"
+        }
+    }
+    if r.contains("@sha256:") {
+        let parts = r.split("@sha256:")
+        if parts.len() == 2 {
+            let sha = parts[1]
+            let end = if sha.len() > 8 { sha.floor_char_boundary(8u64) } else { sha.len() }
+            let short_sha: view str = sha[0..end]
+            return "${parts[0]}@$short_sha"
+        }
+    }
+    if r.len() > 16 {
+        let end = r.floor_char_boundary(16)
+        let clipped: view str = r[0..end]
+        return clipped.to_owned()
+    }
+    r
+}
+
+/// Returns the `TableCol` schema for a given `ResourceKind`.
+pub fn columns_for_kind(kind: ResourceKind, all_namespaces: bool) -> Vec<tui.kit.TableCol> {
+    let cols: Vec<tui.kit.TableCol> = []
+    if all_namespaces && kind.is_namespaced() {
+        cols.push(tui.kit.TableCol { title: "NAMESPACE", width: tui.Sizing.fixed(14) })
+    }
+    let k = kind.api_resource.kind
+    let g = kind.api_resource.group
+    if g.is_empty() && k == "Pod" {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(7), align: tui.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(18) })
+        cols.push(tui.kit.TableCol { title: "RESTARTS", width: tui.Sizing.fixed(8), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "IP", width: tui.Sizing.fixed(15) })
+        cols.push(tui.kit.TableCol { title: "NODE", width: tui.Sizing.fixed(16) })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if g == "apps" && k == "Deployment" {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(9), align: tui.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "UP-TO-DATE", width: tui.Sizing.fixed(10), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AVAILABLE", width: tui.Sizing.fixed(10), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if g == "apps" && (k == "StatefulSet" || k == "DaemonSet" || k == "ReplicaSet") {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(10), align: tui.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if g == "batch" && k == "Job" {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "COMPLETIONS", width: tui.Sizing.fixed(11), align: tui.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(12) })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if g == "batch" && k == "CronJob" {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "SCHEDULE", width: tui.Sizing.fixed(16) })
+        cols.push(tui.kit.TableCol { title: "SUSPEND", width: tui.Sizing.fixed(9), align: tui.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "ACTIVE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if g.is_empty() && k == "Service" {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "TYPE", width: tui.Sizing.fixed(14) })
+        cols.push(tui.kit.TableCol { title: "CLUSTER-IP", width: tui.Sizing.fixed(16) })
+        cols.push(tui.kit.TableCol { title: "PORTS", width: tui.Sizing.fixed(18) })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if g == "networking.k8s.io" && k == "Ingress" {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "CLASS", width: tui.Sizing.fixed(14) })
+        cols.push(tui.kit.TableCol { title: "HOSTS", width: tui.Sizing.fixed(26) })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if g.is_empty() && k == "PersistentVolumeClaim" {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(12) })
+        cols.push(tui.kit.TableCol { title: "VOLUME", width: tui.Sizing.fixed(22) })
+        cols.push(tui.kit.TableCol { title: "CAPACITY", width: tui.Sizing.fixed(10), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if g.is_empty() && k == "Node" {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(12) })
+        cols.push(tui.kit.TableCol { title: "ROLES", width: tui.Sizing.fixed(16) })
+        cols.push(tui.kit.TableCol { title: "VERSION", width: tui.Sizing.fixed(12) })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if g.is_empty() && k == "Namespace" {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(12) })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if g.is_empty() && k == "Event" {
+        cols.push(tui.kit.TableCol { title: "TYPE", width: tui.Sizing.fixed(9) })
+        cols.push(tui.kit.TableCol { title: "REASON", width: tui.Sizing.fixed(18) })
+        cols.push(tui.kit.TableCol { title: "OBJECT", width: tui.Sizing.fixed(22) })
+        cols.push(tui.kit.TableCol { title: "MESSAGE", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if g.is_empty() && k == "ConfigMap" {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "DATA", width: tui.Sizing.fixed(8), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if g.is_empty() && k == "Secret" {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "TYPE", width: tui.Sizing.fixed(26) })
+        cols.push(tui.kit.TableCol { title: "DATA", width: tui.Sizing.fixed(6), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if kind.is_helm() {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.fixed(24) })
+        cols.push(tui.kit.TableCol { title: "REV", width: tui.Sizing.fixed(5), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(14) })
+        cols.push(tui.kit.TableCol { title: "CHART / APP", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "HISTORY", width: tui.Sizing.fixed(8), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if kind.is_flux_source() {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.fixed(22) })
+        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(10) })
+        cols.push(tui.kit.TableCol { title: "REVISION", width: tui.Sizing.fixed(16) })
+        cols.push(tui.kit.TableCol { title: "URL / REF", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "SUSPENDED", width: tui.Sizing.fixed(10), align: tui.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if kind.is_flux() {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.fixed(22) })
+        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(12) })
+        cols.push(tui.kit.TableCol { title: "REVISION", width: tui.Sizing.fixed(16) })
+        cols.push(tui.kit.TableCol { title: "SOURCE", width: tui.Sizing.fixed(20) })
+        cols.push(tui.kit.TableCol { title: "SUSPENDED", width: tui.Sizing.fixed(10), align: tui.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else if kind.is_gitops() {
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.fixed(24) })
+        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(10) })
+        cols.push(tui.kit.TableCol { title: "SUSPENDED", width: tui.Sizing.fixed(10), align: tui.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    } else {
+        // Generic CRD / fallback pipeline (sofka's single generic object pipeline!)
+        cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
+        cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(18) })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+    }
+    cols
+}
+
+/// Projects one `kube.DynamicObject` into a `ResourceRow` matching `columns_for_kind`.
+pub fn project_object(
+    kind: ResourceKind,
+    obj: kube.DynamicObject,
+    obj_idx: u64,
+    all_namespaces: bool,
+    now_secs: i64,
+) -> ResourceRow {
+    let ns = (obj.metadata.r#namespace ?? "").clone()
+    let name = (obj.metadata.name ?? "<unnamed>").clone()
+    let uid = (obj.metadata.uid ?? "$ns/$name").clone()
+    let age = format_age(obj.metadata.creation_timestamp, now_secs)
+    let age_key = if obj.metadata.creation_timestamp is .Some(ts) {
+        if parse_rfc3339_secs(ts) is .Some(secs) {
+            SortKey.Num { val: secs }
+        } else {
+            SortKey.Text { val: ascii_lower(age) }
+        }
+    } else {
+        SortKey.Missing
+    }
+    let cells: Vec<str> = []
+    let tones: Vec<CellTone> = []
+    let sort_keys: Vec<SortKey> = []
+
+    if all_namespaces && kind.is_namespaced() {
+        cells.push(ns.clone())
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Text { val: ascii_lower(ns) })
+    }
+
+    let k = kind.api_resource.kind
+    let g = kind.api_resource.group
+    if g.is_empty() && k == "Pod" {
+        let (ready, ready_num, st, restarts, restarts_num, ip, node) = pod_columns(obj)
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push(ready)
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Num { val: ready_num })
+        cells.push(st.clone())
+        tones.push(tone_for_status(st))
+        sort_keys.push(SortKey.Text { val: ascii_lower(st) })
+        let r_tone = if restarts != "0" { CellTone.Warn } else { CellTone.Quiet }
+        cells.push(restarts)
+        tones.push(r_tone)
+        sort_keys.push(SortKey.Num { val: restarts_num })
+        cells.push(ip.clone())
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Text { val: ascii_lower(ip) })
+        cells.push(node.clone())
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Text { val: ascii_lower(node) })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if g == "apps" && k == "Deployment" {
+        let sp = parse_obj_field(obj, "spec")
+        let st = parse_obj_field(obj, "status")
+        let desired = if sp is .Some(s) { json_i64(s, "replicas") ?? 1 } else { 1 }
+        let ready = if st is .Some(s) { json_i64(s, "readyReplicas") ?? 0 } else { 0 }
+        let updated = if st is .Some(s) { json_i64(s, "updatedReplicas") ?? 0 } else { 0 }
+        let avail = if st is .Some(s) { json_i64(s, "availableReplicas") ?? 0 } else { 0 }
+        let ready_tone = if ready >= desired && desired > 0 { CellTone.Ok } else if ready == 0 && desired > 0 { CellTone.Danger } else { CellTone.Warn }
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push("$ready/$desired")
+        tones.push(ready_tone)
+        sort_keys.push(SortKey.Num { val: ready })
+        cells.push("$updated")
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Num { val: updated })
+        cells.push("$avail")
+        tones.push(ready_tone)
+        sort_keys.push(SortKey.Num { val: avail })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if g == "apps" && (k == "StatefulSet" || k == "DaemonSet" || k == "ReplicaSet") {
+        let sp = parse_obj_field(obj, "spec")
+        let st = parse_obj_field(obj, "status")
+        let (ready, desired) = if k == "DaemonSet" {
+            let d = if st is .Some(s) { json_i64(s, "desiredNumberScheduled") ?? 0 } else { 0 }
+            let r = if st is .Some(s) { json_i64(s, "numberReady") ?? 0 } else { 0 }
+            (r, d)
+        } else {
+            let d = if sp is .Some(s) { json_i64(s, "replicas") ?? 1 } else { 1 }
+            let r = if st is .Some(s) { json_i64(s, "readyReplicas") ?? 0 } else { 0 }
+            (r, d)
+        }
+        let rt = if ready >= desired { CellTone.Ok } else { CellTone.Warn }
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push("$ready/$desired")
+        tones.push(rt)
+        sort_keys.push(SortKey.Num { val: ready })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if g == "batch" && k == "Job" {
+        let sp = parse_obj_field(obj, "spec")
+        let st = parse_obj_field(obj, "status")
+        let desired = if sp is .Some(s) { json_i64(s, "completions") ?? 1 } else { 1 }
+        let succeeded = if st is .Some(s) { json_i64(s, "succeeded") ?? 0 } else { 0 }
+        let failed = if st is .Some(s) { json_i64(s, "failed") ?? 0 } else { 0 }
+        let active = if st is .Some(s) { json_i64(s, "active") ?? 0 } else { 0 }
+        let cond_failed = if st is .Some(sv) {
+            if find_condition_status(sv, "Failed") is .Some((cv, _, _)) { cv == "True" } else { false }
+        } else {
+            false
+        }
+        let cond_complete = if st is .Some(sv) {
+            if find_condition_status(sv, "Complete") is .Some((cv, _, _)) { cv == "True" } else { false }
+        } else {
+            false
+        }
+        let (job_st, job_tone) = if cond_failed || failed > 0 {
+            ("Failed", CellTone.Danger)
+        } else if cond_complete || (desired > 0 && succeeded >= desired) {
+            ("Complete", CellTone.Ok)
+        } else if active > 0 {
+            ("Running", CellTone.Accent)
+        } else {
+            ("Pending", CellTone.Warn)
+        }
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push("$succeeded/$desired")
+        tones.push(job_tone)
+        sort_keys.push(SortKey.Num { val: succeeded })
+        cells.push(job_st.clone())
+        tones.push(job_tone)
+        sort_keys.push(SortKey.Text { val: ascii_lower(job_st) })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if g == "batch" && k == "CronJob" {
+        let sp = parse_obj_field(obj, "spec")
+        let st = parse_obj_field(obj, "status")
+        let sched = if sp is .Some(s) { json_str(s, "schedule") ?? "-" } else { "-" }
+        let suspend = if sp is .Some(s) { json_bool(s, "suspend") ?? false } else { false }
+        let active_n = if st is .Some(sv) {
+            if sv.get_view("active") is .Some(av) { av.len().to_i64() } else { 0i64 }
+        } else {
+            0i64
+        }
+        let susp_str = if suspend { "True" } else { "False" }
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push(sched.clone())
+        tones.push(CellTone.Accent)
+        sort_keys.push(SortKey.Text { val: ascii_lower(sched) })
+        cells.push(susp_str.clone())
+        tones.push(if suspend { CellTone.Warn } else { CellTone.Quiet })
+        sort_keys.push(SortKey.Text { val: ascii_lower(susp_str) })
+        cells.push("$active_n")
+        tones.push(if active_n > 0 { CellTone.Ok } else { CellTone.Quiet })
+        sort_keys.push(SortKey.Num { val: active_n })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if g.is_empty() && k == "Service" {
+        let sp = parse_obj_field(obj, "spec")
+        let svc_type = if sp is .Some(s) { json_str(s, "type") ?? "ClusterIP" } else { "ClusterIP" }
+        let cip = if sp is .Some(s) { json_str(s, "clusterIP") ?? "<none>" } else { "<none>" }
+        let ports_str = format_service_ports(sp)
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push(svc_type.clone())
+        tones.push(CellTone.Accent)
+        sort_keys.push(SortKey.Text { val: ascii_lower(svc_type) })
+        cells.push(cip.clone())
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Text { val: ascii_lower(cip) })
+        cells.push(ports_str.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(ports_str) })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if g == "networking.k8s.io" && k == "Ingress" {
+        let sp = parse_obj_field(obj, "spec")
+        let cls = if sp is .Some(s) {
+            json_str(s, "ingressClassName")
+                ?? obj.metadata.annotations.get_cloned("kubernetes.io/ingress.class")
+                ?? "<none>"
+        } else {
+            obj.metadata.annotations.get_cloned("kubernetes.io/ingress.class") ?? "<none>"
+        }
+        let hosts = format_ingress_hosts(sp)
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push(cls.clone())
+        tones.push(CellTone.Accent)
+        sort_keys.push(SortKey.Text { val: ascii_lower(cls) })
+        cells.push(hosts.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(hosts) })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if g.is_empty() && k == "PersistentVolumeClaim" {
+        let sp = parse_obj_field(obj, "spec")
+        let st = parse_obj_field(obj, "status")
+        let phase = if st is .Some(sv) { json_str(sv, "phase") ?? "Pending" } else { "Pending" }
+        let vol = if sp is .Some(sv) { json_str(sv, "volumeName") ?? "<none>" } else { "<none>" }
+        let cap = if st is .Some(sv) {
+            if sv.get_view("capacity") is .Some(cv) {
+                json_str(cv.clone(), "storage") ?? "-"
+            } else {
+                "-"
+            }
+        } else {
+            "-"
+        }
+        let cap_sk = if parse_k8s_quantity_milli(cap) is .Some(m) {
+            SortKey.Num { val: m }
+        } else {
+            SortKey.Text { val: ascii_lower(cap) }
+        }
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push(phase.clone())
+        tones.push(tone_for_status(phase))
+        sort_keys.push(SortKey.Text { val: ascii_lower(phase) })
+        cells.push(vol.clone())
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Text { val: ascii_lower(vol) })
+        cells.push(cap)
+        tones.push(CellTone.Normal)
+        sort_keys.push(cap_sk)
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if g.is_empty() && k == "Node" {
+        let st = parse_obj_field(obj, "status")
+        let ready_st = "Unknown"
+        if st is .Some(sv) {
+            if find_condition_status(sv, "Ready") is .Some((cond_val, _, _)) {
+                ready_st = if cond_val == "True" { "Ready" } else { "NotReady" }
+            }
+        }
+        let roles = node_roles(obj.metadata.labels)
+        let ver = if st is .Some(sv) {
+            if sv.get_view("nodeInfo") is .Some(ni) {
+                json_str(ni.clone(), "kubeletVersion") ?? "-"
+            } else {
+                "-"
+            }
+        } else {
+            "-"
+        }
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push(ready_st.clone())
+        tones.push(tone_for_status(ready_st))
+        sort_keys.push(SortKey.Text { val: ascii_lower(ready_st) })
+        cells.push(roles.clone())
+        tones.push(CellTone.Accent)
+        sort_keys.push(SortKey.Text { val: ascii_lower(roles) })
+        cells.push(ver.clone())
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Text { val: ascii_lower(ver) })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if g.is_empty() && k == "Namespace" {
+        let st = parse_obj_field(obj, "status")
+        let phase = if st is .Some(sv) { json_str(sv, "phase") ?? "Active" } else { "Active" }
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push(phase.clone())
+        tones.push(tone_for_status(phase))
+        sort_keys.push(SortKey.Text { val: ascii_lower(phase) })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if g.is_empty() && k == "Event" {
+        let ev_type = parse_obj_field(obj, "type")
+        let ev_type_str = if ev_type is .Some(v) { v.as_str() ?? "Normal" } else { "Normal" }
+        let reason = if parse_obj_field(obj, "reason") is .Some(v) { v.as_str() ?? "-" } else { "-" }
+        let msg = if parse_obj_field(obj, "message") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let involved = if parse_obj_field(obj, "involvedObject") is .Some(v) {
+            let ik = json_str(v, "kind") ?? ""
+            let iname = json_str(v, "name") ?? ""
+            if ik.is_empty() { iname } else { "$ik/$iname" }
+        } else {
+            name.clone()
+        }
+        cells.push(ev_type_str.clone())
+        tones.push(if ev_type_str == "Warning" { CellTone.Warn } else { CellTone.Ok })
+        sort_keys.push(SortKey.Text { val: ascii_lower(ev_type_str) })
+        cells.push(reason.clone())
+        tones.push(if ev_type_str == "Warning" { CellTone.Warn } else { CellTone.Normal })
+        sort_keys.push(SortKey.Text { val: ascii_lower(reason) })
+        cells.push(involved.clone())
+        tones.push(CellTone.Accent)
+        sort_keys.push(SortKey.Text { val: ascii_lower(involved) })
+        cells.push(msg.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(msg) })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if g.is_empty() && k == "ConfigMap" {
+        let (count_str, count_num) = if parse_obj_field(obj, "_table_data_count") is .Some(cv) {
+            let cs = cv.as_str() ?? "0"
+            let cn_opt: Option<i64> = try std.num.parse_i64(cs.trim())
+            (cs, cn_opt ?? 0i64)
+        } else {
+            let d_len = if parse_obj_field(obj, "data") is .Some(dv) { dv.len() } else { 0u64 }
+            let b_len = if parse_obj_field(obj, "binaryData") is .Some(bv) { bv.len() } else { 0u64 }
+            let total = (d_len + b_len).to_i64()
+            ("$total", total)
+        }
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push(count_str)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Num { val: count_num })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if g.is_empty() && k == "Secret" {
+        let sec_type = if parse_obj_field(obj, "type") is .Some(tv) { tv.as_str() ?? "Opaque" } else { "Opaque" }
+        let (count_str, count_num) = if parse_obj_field(obj, "_table_data_count") is .Some(cv) {
+            let cs = cv.as_str() ?? "0"
+            let cn_opt: Option<i64> = try std.num.parse_i64(cs.trim())
+            (cs, cn_opt ?? 0i64)
+        } else if parse_obj_field(obj, "data") is .Some(dv) {
+            let n = dv.len().to_i64()
+            ("$n", n)
+        } else {
+            ("0", 0i64)
+        }
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push(sec_type.clone())
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Text { val: ascii_lower(sec_type) })
+        cells.push(count_str)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Num { val: count_num })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if kind.is_helm() {
+        let st = parse_obj_field(obj, "status")
+        let rev = if st is .Some(sv) { json_i64(sv, "revision") ?? 0 } else { 0 }
+        let hist_n = if st is .Some(sv) { json_i64(sv, "revisions") ?? 1 } else { 1 }
+        let status_str = if st is .Some(sv) { json_str(sv, "status") ?? "unknown" } else { "unknown" }
+        let chart_str = if st is .Some(sv) { json_str(sv, "chart") ?? "" } else { "" }
+        let app_ver = if st is .Some(sv) { json_str(sv, "appVersion") ?? "" } else { "" }
+        let chart_app = if !chart_str.is_empty() && !app_ver.is_empty() {
+            "$chart_str ($app_ver)"
+        } else if !chart_str.is_empty() {
+            chart_str
+        } else if !app_ver.is_empty() {
+            "app:$app_ver"
+        } else {
+            "helm.sh/release.v1"
+        }
+        let s_tone = if status_str == "deployed" {
+            CellTone.Ok
+        } else if status_str == "failed" {
+            CellTone.Danger
+        } else if status_str.starts_with("pending") || status_str == "uninstalling" {
+            CellTone.Warn
+        } else {
+            CellTone.Quiet
+        }
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push("$rev")
+        tones.push(CellTone.Accent)
+        sort_keys.push(SortKey.Num { val: rev })
+        cells.push(status_str.clone())
+        tones.push(s_tone)
+        sort_keys.push(SortKey.Text { val: ascii_lower(status_str) })
+        cells.push(chart_app.clone())
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Text { val: ascii_lower(chart_app) })
+        cells.push("$hist_n")
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Num { val: hist_n })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if kind.is_flux_source() {
+        let sp = parse_obj_field(obj, "spec")
+        let st = parse_obj_field(obj, "status")
+        let suspended = if sp is .Some(s) { json_bool(s, "suspend") ?? false } else { false }
+        let ready_str = "Unknown"
+        if st is .Some(sv) {
+            if find_condition_status(sv, "Ready") is .Some((cval, _, _)) {
+                ready_str = if cval == "True" {
+                    "True"
+                } else if cval == "False" {
+                    "False"
+                } else {
+                    "Unknown"
+                }
+            }
+        }
+        let rev_str = ""
+        if st is .Some(sv) {
+            if sv.get_view("artifact") is .Some(av) {
+                rev_str = short_flux_revision(json_str(av.clone(), "revision") ?? "")
+            }
+        }
+        let url_ref = ""
+        if sp is .Some(sv) {
+            let url = json_str(sv, "url") ?? ""
+            let ref_part = if sv.get_view("ref") is .Some(rv) {
+                json_str(rv.clone(), "branch") ?? json_str(rv.clone(), "tag") ?? json_str(rv.clone(), "semver") ?? ""
+            } else {
+                ""
+            }
+            url_ref = if !ref_part.is_empty() && !url.is_empty() {
+                "$url ($ref_part)"
+            } else if !url.is_empty() {
+                url
+            } else {
+                ref_part
+            }
+        }
+        let req_at = obj.metadata.annotations.get_cloned("reconcile.fluxcd.io/requestedAt") ?? ""
+        let handled_at = if st is .Some(sv) { json_str(sv, "lastHandledReconcileAt") ?? "" } else { "" }
+        let reconciling = !req_at.is_empty() && req_at != handled_at
+        let eff_ready = if reconciling { "Reconciling" } else { ready_str }
+        let r_tone = if suspended {
+            CellTone.Warn
+        } else if reconciling {
+            CellTone.Accent
+        } else if ready_str == "True" {
+            CellTone.Ok
+        } else if ready_str == "Unknown" {
+            CellTone.Warn
+        } else {
+            CellTone.Danger
+        }
+        let rev_cell = if rev_str.is_empty() { "-" } else { rev_str }
+        let susp_cell = if suspended { "True" } else { "False" }
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push(eff_ready.clone())
+        tones.push(r_tone)
+        sort_keys.push(SortKey.Text { val: ascii_lower(eff_ready) })
+        cells.push(rev_cell.clone())
+        tones.push(CellTone.Accent)
+        sort_keys.push(SortKey.Text { val: ascii_lower(rev_cell) })
+        cells.push(url_ref.clone())
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Text { val: ascii_lower(url_ref) })
+        cells.push(susp_cell.clone())
+        tones.push(if suspended { CellTone.Warn } else { CellTone.Quiet })
+        sort_keys.push(SortKey.Text { val: ascii_lower(susp_cell) })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if kind.is_flux() {
+        let sp = parse_obj_field(obj, "spec")
+        let st = parse_obj_field(obj, "status")
+        let suspended = if sp is .Some(s) { json_bool(s, "suspend") ?? false } else { false }
+        let ready_str = "Unknown"
+        let msg_str = ""
+        if st is .Some(sv) {
+            if find_condition_status(sv, "Ready") is .Some((cval, reason, msg)) {
+                ready_str = if cval == "True" {
+                    "True"
+                } else if cval == "False" {
+                    "False"
+                } else {
+                    "Unknown"
+                }
+                msg_str = if !msg.is_empty() { msg } else { reason }
+            }
+        }
+        let rev_str = if st is .Some(sv) {
+            short_flux_revision(
+                json_str(sv, "lastAppliedRevision")
+                    ?? json_str(sv, "lastAttemptedRevision")
+                    ?? "",
+            )
+        } else {
+            ""
+        }
+        let src_str = ""
+        if sp is .Some(sv) {
+            if sv.get_view("sourceRef") is .Some(sr) {
+                let sk = json_str(sr.clone(), "kind") ?? ""
+                let sn = json_str(sr.clone(), "name") ?? ""
+                if !sn.is_empty() {
+                    src_str = if !sk.is_empty() { "$sk/$sn" } else { sn }
+                }
+            } else if sv.get_view("chart") is .Some(ch) {
+                if ch.get_view("spec") is .Some(csp) {
+                    let cname = json_str(csp.clone(), "chart") ?? ""
+                    let cver = json_str(csp.clone(), "version") ?? ""
+                    if !cname.is_empty() {
+                        src_str = if !cver.is_empty() { "$cname:$cver" } else { cname }
+                    }
+                }
+            }
+        }
+        let req_at = obj.metadata.annotations.get_cloned("reconcile.fluxcd.io/requestedAt") ?? ""
+        let handled_at = if st is .Some(sv) { json_str(sv, "lastHandledReconcileAt") ?? "" } else { "" }
+        let reconciling = !req_at.is_empty() && req_at != handled_at
+        let eff_ready = if reconciling { "Reconciling" } else { ready_str }
+        let r_tone = if suspended {
+            CellTone.Warn
+        } else if reconciling {
+            CellTone.Accent
+        } else if ready_str == "True" {
+            CellTone.Ok
+        } else if ready_str == "Unknown" {
+            CellTone.Warn
+        } else {
+            CellTone.Danger
+        }
+        let rev_cell = if rev_str.is_empty() { "-" } else { rev_str }
+        let src_cell = if src_str.is_empty() { "-" } else { src_str }
+        let susp_cell = if suspended { "True" } else { "False" }
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push(eff_ready.clone())
+        tones.push(r_tone)
+        sort_keys.push(SortKey.Text { val: ascii_lower(eff_ready) })
+        cells.push(rev_cell.clone())
+        tones.push(CellTone.Accent)
+        sort_keys.push(SortKey.Text { val: ascii_lower(rev_cell) })
+        cells.push(src_cell.clone())
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Text { val: ascii_lower(src_cell) })
+        cells.push(susp_cell.clone())
+        tones.push(if suspended { CellTone.Warn } else { CellTone.Quiet })
+        sort_keys.push(SortKey.Text { val: ascii_lower(susp_cell) })
+        cells.push(msg_str.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(msg_str) })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else if kind.is_gitops() {
+        let sp = parse_obj_field(obj, "spec")
+        let st = parse_obj_field(obj, "status")
+        let suspended = if sp is .Some(s) { json_bool(s, "suspend") ?? false } else { false }
+        let ready_str = "Unknown"
+        let msg_str = ""
+        if st is .Some(sv) {
+            if find_condition_status(sv, "Ready") is .Some((cval, reason, msg)) {
+                ready_str = if cval == "True" {
+                    "True"
+                } else if cval == "False" {
+                    "False"
+                } else {
+                    "Unknown"
+                }
+                msg_str = if !msg.is_empty() { msg } else { reason }
+            } else if sv.get_view("sync") is .Some(sync_v) {
+                ready_str = json_str(sync_v.clone(), "status") ?? "Unknown"
+                if sv.get_view("health") is .Some(hv) {
+                    msg_str = json_str(hv.clone(), "status") ?? ""
+                }
+            }
+        }
+        let r_tone = if suspended {
+            CellTone.Warn
+        } else if ready_str == "True" || ready_str == "Synced" {
+            CellTone.Ok
+        } else if ready_str == "Unknown" {
+            CellTone.Warn
+        } else {
+            CellTone.Danger
+        }
+        let susp_cell = if suspended { "True" } else { "False" }
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push(ready_str.clone())
+        tones.push(r_tone)
+        sort_keys.push(SortKey.Text { val: ascii_lower(ready_str) })
+        cells.push(susp_cell.clone())
+        tones.push(if suspended { CellTone.Warn } else { CellTone.Quiet })
+        sort_keys.push(SortKey.Text { val: ascii_lower(susp_cell) })
+        cells.push(msg_str.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(msg_str) })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    } else {
+        // Generic CRD projection
+        let st_str = extract_generic_status(obj)
+        cells.push(name.clone())
+        tones.push(CellTone.Normal)
+        sort_keys.push(SortKey.Text { val: ascii_lower(name) })
+        cells.push(st_str.clone())
+        tones.push(tone_for_status(st_str))
+        sort_keys.push(SortKey.Text { val: ascii_lower(st_str) })
+        cells.push(age)
+        tones.push(CellTone.Quiet)
+        sort_keys.push(age_key)
+    }
+
+    let search_blob = std.bytes.Bytes.with_capacity(64)
+    search_blob.push_str(ns)
+    search_blob.push_byte(0x20)
+    search_blob.push_str(name)
+    for ci in 0u64..cells.len() {
+        search_blob.push_byte(0x20)
+        search_blob.push_str(cells[ci])
+    }
+    let search_key = ascii_lower(search_blob.to_str() ?? "")
+
+    ResourceRow { uid, r#namespace: ns, name, cells, tones, sort_keys, search_key, obj_idx }
+}
+
+priv fn format_ingress_hosts(sp: Option<std.json.Value>) -> str {
+    let .Some(s) = sp else { return "*" }
+    let .Some(rules) = s.get_view("rules") else { return "*" }
+    if rules.len() == 0 { return "*" }
+    let hosts: Vec<str> = []
+    for i in 0u64..rules.len() {
+        if rules.at_view(i) is .Some(r) {
+            if json_str(r.clone(), "host") is .Some(h) {
+                if !h.is_empty() {
+                    hosts.push(h)
+                }
+            }
+        }
+    }
+    if hosts.is_empty() { "*" } else { std.text.join(hosts, ",") }
+}
+
+priv fn format_service_ports(sp: Option<std.json.Value>) -> str {
+    let .Some(s) = sp else { return "<none>" }
+    let .Some(ports) = s.get_view("ports") else { return "<none>" }
+    if ports.len() == 0 { return "<none>" }
+    let parts: Vec<str> = []
+    for i in 0u64..ports.len() {
+        if ports.at_view(i) is .Some(p) {
+            let pv = p.clone()
+            let port = json_i64(pv, "port") ?? 0
+            let proto = json_str(pv, "protocol") ?? "TCP"
+            parts.push("$port/$proto")
+        }
+    }
+    if parts.is_empty() { "<none>" } else { std.text.join(parts, ",") }
+}
+
+priv fn node_roles(labels: Map<str, str>) -> str {
+    let roles: Vec<str> = []
+    let prefix = "node-role.kubernetes.io/"
+    labels.for_each { k, _v =>
+        if k.starts_with(prefix) && k.len() > prefix.len() {
+            let role_v: view str = k[prefix.len()..k.len()]
+            roles.push(role_v.to_owned())
+        }
+    }
+    if roles.is_empty() {
+        "<none>"
+    } else {
+        roles.sort()
+        std.text.join(roles, ",")
+    }
+}
+
+/// Auto-extracts a status summary from arbitrary CRDs (`status.phase`, `Failed`/`Complete`/`Ready` conditions).
+pub fn extract_generic_status(obj: kube.DynamicObject) -> str {
+    if parse_obj_field(obj, "status") is .Some(sv) {
+        if json_str(sv, "phase") is .Some(p) {
+            return p
+        }
+        if find_condition_status(sv, "Failed") is .Some((cval, reason, _)) {
+            if cval == "True" {
+                return if !reason.is_empty() { reason } else { "Failed" }
+            }
+        }
+        if json_i64(sv, "failed") is .Some(fn_cnt) {
+            if fn_cnt > 0 {
+                return "Failed"
+            }
+        }
+        if find_condition_status(sv, "Complete") is .Some((cval, _, _)) {
+            if cval == "True" {
+                return "Complete"
+            }
+        }
+        if find_condition_status(sv, "Ready") is .Some((cval, reason, _)) {
+            if cval == "True" {
+                return "Ready"
+            } else if cval == "Unknown" {
+                return "Unknown"
+            } else if !reason.is_empty() {
+                return reason
+            } else {
+                return "NotReady"
+            }
+        }
+    }
+    "Active"
+}
+
+/// Counts leading ASCII spaces in `line`.
+priv fn leading_spaces(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() && line.byte(i) == 0x20u8 {
+        i += 1
+    }
+    i
+}
+
+/// Compacts YAML sequence items where `yaml.emit` places a bare `-` on its own line
+/// followed by the object's first field indented by 2 spaces (`  -\n    name: x` -> `  - name: x`).
+pub fn compact_yaml_seq_lines(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(lines.len())
+    let i = 0u64
+    while i < lines.len() {
+        let cur = lines[i]
+        let indent = leading_spaces(cur)
+        if indent + 1 == cur.len() && cur.byte(indent) == 0x2Du8 && i + 1 < lines.len() {
+            let merged = std.bytes.Bytes.with_capacity(cur.len() + 32u64)
+            merged.push_str(cur)
+            let expected_indent = indent + 2
+            let consumed = false
+            while i + 1 < lines.len() {
+                let nxt = lines[i + 1]
+                let n_indent = leading_spaces(nxt)
+                if n_indent == expected_indent && n_indent < nxt.len() {
+                    let rest = nxt[n_indent..nxt.len()]
+                    merged.push_byte(0x20u8)
+                    merged.push_str(rest)
+                    i += 1
+                    consumed = true
+                    if rest == "-" {
+                        expected_indent += 2
+                        continue
+                    }
+                }
+                break
+            }
+            if consumed {
+                out.push(merged.to_str() ?? cur.clone())
+            } else {
+                out.push(cur.clone())
+            }
+        } else {
+            out.push(cur.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Formats a `kube.DynamicObject` as YAML lines for the manifest inspector (`y`).
+pub fn format_object_manifest(obj: kube.DynamicObject) -> Vec<str> {
+    let raw = std.json.encode(obj)
+    let text = match (try yaml.parse(raw)) {
+        .Ok(doc) => yaml.emit(doc),
+        .Err(_) => std.json.format_pretty(raw) ?? raw,
+    }
+    compact_yaml_seq_lines(text.lines())
+}
+
+/// Formats a human-readable structured `Describe` view (`d`) for any `kube.DynamicObject`.
+pub fn format_object_describe(obj: kube.DynamicObject, related_events: Vec<kube.DynamicObject>) -> Vec<str> {
+    let lines: Vec<str> = []
+    let kind_str = if obj.types is .Some(tm) { tm.kind } else { "Object" }
+    let api_ver = if obj.types is .Some(tm) { tm.api_version } else { "" }
+    lines.push("Name:         ${obj.metadata.name ?? "<unnamed>"}")
+    if obj.metadata.r#namespace is .Some(ns) {
+        lines.push("Namespace:    $ns")
+    }
+    lines.push("Kind:         $kind_str ($api_ver)")
+    if obj.metadata.uid is .Some(u) {
+        lines.push("UID:          $u")
+    }
+    if obj.metadata.resource_version is .Some(rv) {
+        lines.push("ResourceVer:  $rv")
+    }
+    if obj.metadata.creation_timestamp is .Some(ts) {
+        lines.push("Created:      $ts")
+    }
+
+    lines.push("")
+    lines.push("Labels:")
+    if obj.metadata.labels.len() == 0 {
+        lines.push("  <none>")
+    } else {
+        let lkeys: Vec<str> = []
+        obj.metadata.labels.for_each { k, _v =>
+            lkeys.push(k.clone())
+        }
+        lkeys.sort()
+        for i in 0u64..lkeys.len() {
+            let k = lkeys[i]
+            let v = obj.metadata.labels.get_cloned(k) ?? ""
+            lines.push("  $k=$v")
+        }
+    }
+
+    lines.push("")
+    lines.push("Annotations:")
+    if obj.metadata.annotations.len() == 0 {
+        lines.push("  <none>")
+    } else {
+        let akeys: Vec<str> = []
+        obj.metadata.annotations.for_each { k, _v =>
+            akeys.push(k.clone())
+        }
+        akeys.sort()
+        for i in 0u64..akeys.len() {
+            let k = akeys[i]
+            let v = obj.metadata.annotations.get_cloned(k) ?? ""
+            lines.push("  $k: $v")
+        }
+    }
+
+    if kind_str == "Secret" {
+        let sec_type = if parse_obj_field(obj, "type") is .Some(tv) { tv.as_str() ?? "Opaque" } else { "Opaque" }
+        lines.push("")
+        lines.push("Type:         $sec_type")
+        lines.push("Data:")
+        if parse_obj_field(obj, "data") is .Some(std.json.Value.Object { keys, values }) {
+            if keys.len() == 0 {
+                lines.push("  <none>")
+            } else {
+                let dkeys: Vec<str> = Vec.with_capacity(keys.len())
+                let sizes: Map<str, u64> = Map.new()
+                for i in 0u64..keys.len() {
+                    let dk = keys[i]
+                    let raw_b64 = values[i].as_str() ?? ""
+                    let n_bytes = if base64_decode_bytes(raw_b64) is .Some(dec) {
+                        dec.len()
+                    } else {
+                        raw_b64.len()
+                    }
+                    dkeys.push(dk.clone())
+                    sizes.insert(dk.clone(), n_bytes)
+                }
+                dkeys.sort()
+                for i in 0u64..dkeys.len() {
+                    let dk = dkeys[i]
+                    let sz = sizes.get_cloned(dk) ?? 0u64
+                    lines.push("  $dk: $sz bytes (base64, press 'x' to decode)")
+                }
+            }
+        } else {
+            lines.push("  <none>")
+        }
+    }
+
+    if parse_obj_field(obj, "status") is .Some(st) {
+        if st.get_view("conditions") is .Some(conds) {
+            if conds.len() > 0 {
+                lines.push("")
+                lines.push("Conditions:")
+                for i in 0u64..conds.len() {
+                    if conds.at_view(i) is .Some(c) {
+                        let cv = c.clone()
+                        let ct = json_str(cv, "type") ?? "?"
+                        let cs = json_str(cv, "status") ?? "?"
+                        let cr = json_str(cv, "reason") ?? ""
+                        let cm = json_str(cv, "message") ?? ""
+                        let tail = if !cr.is_empty() && !cm.is_empty() {
+                            " ($cr: $cm)"
+                        } else if !cr.is_empty() {
+                            " ($cr)"
+                        } else if !cm.is_empty() {
+                            " ($cm)"
+                        } else {
+                            ""
+                        }
+                        lines.push("  $ct = $cs$tail")
+                    }
+                }
+            }
+        }
+    }
+
+    if !related_events.is_empty() {
+        lines.push("")
+        lines.push("Events:")
+        for i in 0u64..related_events.len() {
+            let ev = related_events[i]
+            let et = if parse_obj_field(ev, "type") is .Some(v) { v.as_str() ?? "Normal" } else { "Normal" }
+            let er = if parse_obj_field(ev, "reason") is .Some(v) { v.as_str() ?? "-" } else { "-" }
+            let em = if parse_obj_field(ev, "message") is .Some(v) { v.as_str() ?? "" } else { "" }
+            lines.push("  [$et] $er: $em")
+        }
+    }
+
+    lines
+}

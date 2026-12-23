@@ -1,0 +1,169 @@
+namespace bloody_k8s
+
+/// Snapshot of a browsed view location for back/forward navigation history.
+@derive(std.Eq, std.Show)
+pub struct NavLocation {
+    pub plural: str,
+    pub group: str = "",
+    pub r#namespace: Option<str>,
+    pub selected_name: Option<(str, str)>,
+    pub filter_query: str,
+}
+
+/// Bounded browser-style back/forward navigation stack.
+@derive(std.Eq, std.Show)
+pub struct NavHistory {
+    pub back: Vec<NavLocation> = [],
+    pub forward: Vec<NavLocation> = [],
+    pub max_entries: u64 = 32u64,
+}
+
+/// Pushes `loc` onto the back stack, deduplicating against the current top,
+/// trimming oldest entries above `max_entries`, and clearing the forward stack.
+pub fn NavHistory.push(mut h: NavHistory, loc: NavLocation) {
+    h.forward.clear()
+    if !h.back.is_empty() && h.back[h.back.len() - 1u64] == loc {
+        return
+    }
+    if h.max_entries == 0u64 {
+        h.back.clear()
+        return
+    }
+    h.back.push(loc.clone())
+    if h.back.len() > h.max_entries {
+        let excess = h.back.len() - h.max_entries
+        h.back = h.back.slice(excess, h.back.len())
+    }
+}
+
+/// Pops the most recent entry from `back`, pushes `current` onto `forward`, and returns it.
+pub fn NavHistory.go_back(mut h: NavHistory, current: NavLocation) -> Option<NavLocation> {
+    let popped: Option<NavLocation> = try h.back.pop()
+    let .Some(loc) = popped else { return .None }
+    h.forward.push(current.clone())
+    if h.max_entries > 0u64 && h.forward.len() > h.max_entries {
+        let excess = h.forward.len() - h.max_entries
+        h.forward = h.forward.slice(excess, h.forward.len())
+    }
+    .Some(loc)
+}
+
+/// Pops the most recent entry from `forward`, pushes `current` onto `back`, and returns it.
+pub fn NavHistory.go_forward(mut h: NavHistory, current: NavLocation) -> Option<NavLocation> {
+    let popped: Option<NavLocation> = try h.forward.pop()
+    let .Some(loc) = popped else { return .None }
+    if h.max_entries == 0u64 {
+        h.back.clear()
+    } else {
+        h.back.push(current.clone())
+        if h.back.len() > h.max_entries {
+            let excess = h.back.len() - h.max_entries
+            h.back = h.back.slice(excess, h.back.len())
+        }
+    }
+    .Some(loc)
+}
+
+/// Returns `true` when there is at least one entry in the back stack.
+pub fn NavHistory.can_go_back(h: NavHistory) -> bool {
+    !h.back.is_empty()
+}
+
+/// Returns `true` when there is at least one entry in the forward stack.
+pub fn NavHistory.can_go_forward(h: NavHistory) -> bool {
+    !h.forward.is_empty()
+}
+
+/// Renders a compact breadcrumb trail of the last 2 back entries plus `current_plural`
+/// (e.g. `"deploy › pods › svc"`).
+pub fn NavHistory.breadcrumb_label(h: NavHistory, current_plural: str) -> str {
+    let parts: Vec<str> = []
+    let start = if h.back.len() > 2u64 {
+        h.back.len() - 2u64
+    } else {
+        0u64
+    }
+    for i in start..h.back.len() {
+        if !h.back[i].plural.is_empty() {
+            parts.push(h.back[i].plural.clone())
+        }
+    }
+    if !current_plural.is_empty() {
+        parts.push(current_plural.clone())
+    }
+    std.text.join(parts, " › ")
+}
+
+/// Persisted quick-jump bookmark for a resource/namespace/filter view.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ViewPin {
+    pub name: str = "",
+    pub resource: str = "",
+    pub r#namespace: Option<str> = .None,
+    pub filter: str = "",
+}
+
+priv fn remove_pin_at(mut pins: Vec<ViewPin>, idx: u64) {
+    let next: Vec<ViewPin> = Vec.with_capacity(pins.len() - 1u64)
+    for i in 0u64..pins.len() {
+        if i != idx {
+            next.push(pins[i].clone())
+        }
+    }
+    pins.clear()
+    for i in 0u64..next.len() {
+        pins.push(next[i].clone())
+    }
+}
+
+/// Updates an existing pin matching `pin.name` (case-insensitive) or appends up to `max_pins`.
+/// Returns the 1-based slot index, or `0` if the name is empty or the list is full.
+pub fn upsert_view_pin(mut pins: Vec<ViewPin>, pin: ViewPin, max_pins: u64 = 9u64) -> u64 {
+    let target = ascii_lower(pin.name.trim())
+    if target.is_empty() {
+        return 0u64
+    }
+    for i in 0u64..pins.len() {
+        if ascii_lower(pins[i].name.trim()) == target {
+            pins[i] = pin.clone()
+            return i + 1u64
+        }
+    }
+    if pins.len() >= max_pins {
+        return 0u64
+    }
+    pins.push(pin.clone())
+    pins.len()
+}
+
+/// Removes a pin by 1-based slot number string (`"1"`..`"9"`) or by pin name (case-insensitive).
+/// Returns `true` if a pin was removed.
+pub fn remove_view_pin(mut pins: Vec<ViewPin>, key: str) -> bool {
+    let trimmed = key.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let slot_opt: Option<u64> = try std.num.parse_u64(trimmed)
+    if slot_opt is .Some(slot) {
+        if slot >= 1u64 && slot <= pins.len() {
+            remove_pin_at(mut pins, slot - 1u64)
+            return true
+        }
+    }
+    let target = ascii_lower(trimmed)
+    for i in 0u64..pins.len() {
+        if ascii_lower(pins[i].name.trim()) == target {
+            remove_pin_at(mut pins, i)
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the pin at 1-based slot `slot_1_based`, or `.None` if out of range.
+pub fn get_view_pin_by_slot(pins: Vec<ViewPin>, slot_1_based: u64) -> Option<ViewPin> {
+    if slot_1_based == 0u64 || slot_1_based > pins.len() {
+        return .None
+    }
+    pins.get_cloned(slot_1_based - 1u64)
+}
