@@ -4,11 +4,14 @@
   <p><strong>A fast, native Kubernetes TUI written in <a href="https://github.com/anomalyco/blood">Blood</a>.</strong></p>
 
   <p>
+    <a href="https://samueltorres.github.io/bloody-k8s/"><img src="https://img.shields.io/badge/website-samueltorres.github.io%2Fbloody--k8s-f43f5e?style=flat-square" alt="Website" /></a>
     <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/language-Blood-d946ef?style=flat-square" alt="Blood" /></a>
     <a href="https://kubernetes.io"><img src="https://img.shields.io/badge/kubernetes-v1.24%2B-326ce5?style=flat-square&logo=kubernetes&logoColor=white" alt="Kubernetes" /></a>
     <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v0.2.0-10b981?style=flat-square" alt="Release v0.2.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square" alt="License: MIT" /></a>
   </p>
+
+  <p><a href="https://samueltorres.github.io/bloody-k8s/">Website &amp; Interactive Tour</a> &middot; <a href="docs/reference.md">Reference Docs</a> &middot; <a href="https://github.com/samueltorres/bloody-k8s/releases">Releases</a></p>
 
   <img src="docs/demos/overview.gif" alt="bloody-k8s overview demo" width="900" />
 </div>
