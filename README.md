@@ -55,6 +55,12 @@ Secrets stay masked by default and decode strictly in memory; bookmark any table
 
 ## Installation
 
+### Homebrew (macOS & Linux)
+
+```bash
+brew install samueltorres/tap/bloody-k8s
+```
+
 ### One-Line Installer (macOS arm64, Linux x86_64 & arm64)
 
 Downloads the latest prebuilt binary from [GitHub Releases](https://github.com/samueltorres/bloody-k8s/releases), verifies its `SHA256SUMS.txt` checksum, and installs to `~/.local/bin/bloody-k8s`:

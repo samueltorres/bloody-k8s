@@ -17,7 +17,7 @@ priv fn draw_charm_header(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) 
 
     v.row_keyed("hdr", width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1), gap: 1, align: .Center) { v =>
         // Signature Charm violet brand pill
-        v.badge(" 🩸 bloody-k8s ", .{
+        v.badge(" bloody-k8s ", .{
             foreground: pal.brand_fg,
             background: pal.brand_bg,
             bold: true,
@@ -1522,7 +1522,7 @@ priv fn draw_confirm_delete(s: AppState, mut v: tui.View<Msg>) {
 priv fn draw_help_overlay(pal: CharmPalette, mut v: tui.View<Msg>) {
     let th = pal.theme
     let mw = clamp_modal_width(v.width(), 70u16)
-    tui.kit.modal(mut v, "help_modal", "🩸 bloody-k8s Keybindings (Esc or ? to close)", .{
+    tui.kit.modal(mut v, "help_modal", "bloody-k8s Keybindings (Esc or ? to close)", .{
         width: .fixed(mw),
         height: .Hug,
         border: .Rounded,

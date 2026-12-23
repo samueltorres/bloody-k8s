@@ -202,7 +202,7 @@ priv fn run_tui_demo(opts: CliOptions, cfg: AppConfig, cfg_path: Option<str>, sy
         kitty: true,
         probes: true,
         tick_ms: 250u64,
-        title: "🩸 bloody-k8s [DEMO]",
+        title: "bloody-k8s [DEMO]",
     }
     let init_mode = if sys_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
     let rt = tui.Runtime.new<Msg>(120u16, 36u16, init_mode, caps, run_cfg)
@@ -307,7 +307,7 @@ priv fn run_tui_live(
         kitty: true,
         probes: true,
         tick_ms: 500u64,
-        title: "🩸 bloody-k8s — $ctx_name",
+        title: "bloody-k8s — $ctx_name",
     }
     let init_mode = if sys_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
     let rt = tui.Runtime.new<Msg>(120u16, 36u16, init_mode, caps, run_cfg)
