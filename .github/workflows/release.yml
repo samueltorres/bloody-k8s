@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: darwin-arm64
+            blood_cpu: ""
+          - os: ubuntu-22.04
+            target: linux-x86_64
+            blood_cpu: ""
+          - os: ubuntu-22.04-arm
+            target: linux-arm64
+            blood_cpu: generic
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev clang
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check & Test
+        env:
+          BLOOD_CPU: ${{ matrix.blood_cpu }}
+        run: |
+          blood --version
+          blood check
+          blood test
+
+      - name: Build release binary
+        env:
+          BLOOD_CPU: ${{ matrix.blood_cpu }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          ARCHIVE="bloody-k8s-${TAG}-${{ matrix.target }}.tar.gz"
+          blood build -o bloody-k8s
+          chmod +x bloody-k8s
+          ./bloody-k8s --help
+          mkdir -p dist/stage
+          cp bloody-k8s LICENSE README.md dist/stage/
+          tar -czf "dist/${ARCHIVE}" -C dist/stage bloody-k8s LICENSE README.md
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum bloody-k8s-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/bloody-k8s-*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/bloody-k8s-*.tar.gz dist/SHA256SUMS.txt \
+              --title "bloody-k8s ${TAG}" \
+              --generate-notes
+          fi

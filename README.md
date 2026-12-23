@@ -53,6 +53,31 @@ Secrets stay masked by default and decode strictly in memory; bookmark any table
 
 ---
 
+## Installation
+
+### One-Line Installer (macOS arm64, Linux x86_64 & arm64)
+
+Downloads the latest prebuilt binary from [GitHub Releases](https://github.com/samueltorres/bloody-k8s/releases), verifies its `SHA256SUMS.txt` checksum, and installs to `~/.local/bin/bloody-k8s`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/samueltorres/bloody-k8s/main/install.sh | sh
+```
+
+Pin a specific version or custom directory:
+
+```bash
+VERSION=v0.1.0 INSTALL_DIR=/usr/local/bin curl -fsSL https://raw.githubusercontent.com/samueltorres/bloody-k8s/main/install.sh | sh
+```
+
+### Prebuilt Archives
+
+Grab the tarball for your platform directly from [GitHub Releases](https://github.com/samueltorres/bloody-k8s/releases):
+- `bloody-k8s-vX.Y.Z-darwin-arm64.tar.gz` (macOS 15+ Apple Silicon)
+- `bloody-k8s-vX.Y.Z-linux-x86_64.tar.gz` (Linux x86_64, glibc 2.35+)
+- `bloody-k8s-vX.Y.Z-linux-arm64.tar.gz` (Linux arm64, glibc 2.35+)
+
+---
+
 ## Quick Start
 
 ### Try it instantly (no cluster required)
@@ -60,21 +85,20 @@ Secrets stay masked by default and decode strictly in memory; bookmark any table
 `bloody-k8s` ships with a realistic built-in demo cluster complete with failing pods, Flux/Argo GitOps resources, secrets, events, and rollout history:
 
 ```bash
-blood build
-./bloody_k8s --demo
+bloody-k8s --demo
 ```
 
 ### Connect to a live cluster
 
 ```bash
 # Use current kubeconfig context (all namespaces)
-./bloody_k8s
+bloody-k8s
 
 # Open production context in read-only mode, starting on Deployments
-./bloody_k8s --context prod-eu-west --namespace payments --resource deploy --readonly
+bloody-k8s --context prod-eu-west --namespace payments --resource deploy --readonly
 
 # Benchmark kubeconfig, API roundtrip, JSON decode, projection & paint latency
-./bloody_k8s --bench
+bloody-k8s --bench
 ```
 
 ### CLI Flags
