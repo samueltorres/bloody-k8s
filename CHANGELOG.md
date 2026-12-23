@@ -5,6 +5,11 @@ All notable changes to `bloody-k8s` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-23
+
+### Fixed
+- **EKS / Kubernetes `/log` HTTP 406 Not Acceptable**: Override the `Accept` header on pod and multi-pod workload log requests to `application/json, */*` (matching `kubectl logs`) instead of strict `text/plain`, fixing log fetching on Amazon EKS and clusters enforcing serializer media-type negotiation.
+
 ## [0.1.0] - 2026-12-23
 
 Initial public release of `bloody-k8s`, a native Kubernetes TUI written in [Blood](https://github.com/anomalyco/blood).

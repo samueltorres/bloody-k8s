@@ -518,6 +518,47 @@ priv fn stream_list_paginated(
     }
 }
 
+priv fn decode_log_bytes_lossy(raw: [u8]) -> str {
+    let s_res = try std.text.from_utf8_slice(raw)
+    if s_res is .Ok(s) {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    for i in 0u64..raw.len {
+        let b = raw[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0x3Fu8) // '?'
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "(invalid utf-8 log output)" }
+}
+
+/// Fetches pod logs with `Accept: application/json, */*` (matching `kubectl logs`).
+/// Kubernetes apiservers (including EKS) reject strict `Accept: text/plain` with HTTP 406
+/// because `/log` negotiates error `Status` responses against registered serializers.
+priv fn fetch_pod_logs_text(
+    client: kube.Client,
+    r#namespace: str,
+    pod_name: str,
+    lp: kube.LogParams,
+) -> str needs { http.Client } fails { kube.Error } {
+    if pod_name.is_empty() {
+        fail kube.Error.InvalidRequest { detail: "pod name must not be empty" }
+    }
+    let pod_ar = kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced)
+    let path = "${pod_ar.item_url_path(.Some(r#namespace.clone()), pod_name)}/log"
+    let req0 = client.build_request(http.Method.Get, path, lp.to_query(), .None, .None)?
+    let hdr_res = try req0.with_header("Accept", "application/json, */*")
+    let req = match hdr_res {
+        .Ok(r) => r,
+        .Err(_) => fail kube.Error.InvalidRequest { detail: "invalid Accept header" },
+    }
+    let resp = client.execute(req)?
+    decode_log_bytes_lossy(resp.body.view_of())
+}
+
 priv fn fetch_multi_pod_logs(
     client: kube.Client,
     pods: Vec<(str, str)>,
@@ -526,20 +567,18 @@ priv fn fetch_multi_pod_logs(
     title: str,
     detail_gen: u64,
 ) -> BackendReply needs { http.Client } {
-    let pod_ar = kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced)
     let limit = if pods.len() > 8u64 { 8u64 } else { pods.len() }
     let streams: Vec<(str, Vec<str>)> = []
     let first_err: Option<str> = .None
     for i in 0u64..limit {
         let (pns, pname) = pods[i]
         let eff_ns = if pns.is_empty() { "default" } else { pns.clone() }
-        let api = kube.Api.namespaced_with<kube.DynamicObject>(client, eff_ns, pod_ar)
         let lp = kube.LogParams {
             previous,
             tail_lines: .Some(tail_lines),
             timestamps: true,
         }
-        let log_res = try api.logs(pname, lp)
+        let log_res = try fetch_pod_logs_text(client, eff_ns, pname, lp)
         match log_res {
             .Ok(text) => {
                 if !text.is_empty() {
@@ -723,14 +762,12 @@ priv fn execute_cmd_http(
             }
         }
         BackendCmd.FetchLogs { r#namespace, pod_name, tail_lines, container, previous, detail_gen } => {
-            let pod_ar = kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced)
-            let api = kube.Api.namespaced_with<kube.DynamicObject>(client, r#namespace, pod_ar)
             let lp = kube.LogParams {
                 container: container.clone(),
                 previous,
                 tail_lines: .Some(tail_lines),
             }
-            let log_res = try api.logs(pod_name, lp)
+            let log_res = try fetch_pod_logs_text(client, r#namespace, pod_name, lp)
             let reply = match log_res {
                 .Ok(text) => {
                     let lines: Vec<str> = if text.is_empty() { ["(no log output)"] } else { text.lines() }
