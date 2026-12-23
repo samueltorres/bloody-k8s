@@ -1,26 +1,38 @@
-# 🩸 bloody-k8s
+<div align="center">
+  <img src="docs/assets/logo.svg" alt="bloody-k8s logo" width="136" height="136" />
+  <h1>bloody-k8s</h1>
+  <p><strong>A fast, native Kubernetes TUI written in <a href="https://github.com/anomalyco/blood">Blood</a> — zero GC, HTTP/2 mTLS, built-in incident diagnostics, cluster triage, and GitOps control.</strong></p>
 
-**A fast, native Kubernetes TUI written in [Blood](https://github.com/anomalyco/blood) — zero GC, HTTP/2 mTLS, built-in incident diagnostics, cluster triage, and GitOps control.**
+  <p>
+    <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/language-Blood-d946ef?style=flat-square" alt="Blood" /></a>
+    <a href="https://kubernetes.io"><img src="https://img.shields.io/badge/kubernetes-v1.24%2B-326ce5?style=flat-square&logo=kubernetes&logoColor=white" alt="Kubernetes" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v0.1.0-10b981?style=flat-square" alt="Release v0.1.0" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square" alt="License: MIT" /></a>
+  </p>
 
-[![Blood](https://img.shields.io/badge/language-Blood-d946ef?style=flat-square)](https://github.com/anomalyco/blood)
-[![Kubernetes](https://img.shields.io/badge/kubernetes-v1.24%2B-326ce5?style=flat-square&logo=kubernetes&logoColor=white)](https://kubernetes.io)
-[![Release](https://img.shields.io/badge/release-v0.1.0-10b981?style=flat-square)](CHANGELOG.md)
-[![License: MIT](https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square)](LICENSE)
+  <img src="docs/demos/overview.gif" alt="bloody-k8s overview demo: browsing pods, live filtering, fuzzy command palette, and theme switching" width="900" />
+</div>
 
-```text
-┌──────────────────────────────────────────────────────────────────────────────────────────┐
-│ 🩸 bloody-k8s  ctx: prod-eu-west  ns: all  pods (14)   v1.31.2  [AUTO:DARK]  [READ-ONLY] │
-├──────────────────────────────────────────────────────────────────────────────────────────┤
-│ NAMESPACE    NAME                        READY   STATUS             RESTARTS  AGE        │
-│ payments     checkout-api-7f8d9c-k2p9x   1/1     ● Running          0         4d         │
-│ payments     ledger-worker-6b54f-m9q2z   0/1     ✖ CrashLoopBackOff 14 (2m)   18m   ◄    │
-│ ingress      envoy-gateway-9c4b2-x7v1n   2/2     ● Running          0         11d        │
-│ flux-system  kustomize-controller-8d2f   1/1     ● Running          1         19d        │
-│ search       indexer-0                   0/1     ▲ Pending          0         6m         │
-├──────────────────────────────────────────────────────────────────────────────────────────┤
-│ : cmd  / filter  X diagnose  ! triage  R relations  l logs  B/D diff  T theme  ? help    │
-└──────────────────────────────────────────────────────────────────────────────────────────┘
-```
+---
+
+## See It In Action
+
+All demos below were recorded directly against `./bloody_k8s --demo` using [VHS](https://github.com/charmbracelet/vhs) ([`docs/demos/`](docs/demos/)).
+
+### Cluster-Wide Triage (`!`) & Incident Diagnostics (`X`)
+Rank failing and degraded workloads across namespaces, then jump straight into deterministic root-cause analysis and back with `Backspace`.
+
+![Cluster-wide triage and incident diagnostics demo](docs/demos/triage-diagnostics.gif)
+
+### Multi-Hop Blast-Radius Relations (`R`) & Multi-Pod Workload Logs (`l` / `J`)
+Trace end-to-end dependency graphs (`Deployment → Pods → Node`, `Ingress → Service → Pods`, `GitRepository → Kustomization → Deployment`) and stream JSON pretty-printed logs across matching pods.
+
+![Multi-hop relations and workload logs demo](docs/demos/relations-logs.gif)
+
+### Safe In-Memory Secret Decode (`x`) & Snapshot Time-Travel Diff (`B` / `D`)
+Secrets stay masked by default and decode strictly in memory; bookmark any table (`B`) before a change and inspect exact cell-level `before → after` diffs (`D`).
+
+![Safe secret decode and snapshot diff demo](docs/demos/secrets-diff.gif)
 
 ---
 
