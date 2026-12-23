@@ -1,0 +1,16 @@
+namespace bloody_k8s
+
+pub fn banner() -> str {
+    "bloody-k8s (kube-blood ${kube.VERSION})\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(banner())
+    0
+}
+
+test "links kube-blood and resolves Pod ApiResource" {
+    assert banner().contains("kube-blood")
+    let pod_ar = kube.core.v1.Pod.api_resource()
+    assert pod_ar.url_path(.Some("default")) == "/api/v1/namespaces/default/pods"
+}
