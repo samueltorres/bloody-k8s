@@ -6,6 +6,7 @@ pub struct AppConfig {
     pub theme: str = "charm",
     pub appearance: str = "auto",
     pub read_only: bool = false,
+    pub readonly_contexts: Vec<str> = [],
     pub default_namespace: Option<str> = .None,
     pub default_resource: Option<str> = .None,
     pub custom_colors: Map<str, str> = Map.new(),
@@ -130,6 +131,7 @@ pub fn load_config_from_path(path: str) -> AppConfig needs { std.sys.Fs } {
                 theme: fam,
                 appearance: eff_app,
                 read_only: cfg.read_only,
+                readonly_contexts: cfg.readonly_contexts,
                 default_namespace: cfg.default_namespace,
                 default_resource: cfg.default_resource,
                 custom_colors: cfg.custom_colors,
@@ -159,4 +161,61 @@ pub fn save_config_to_path(path: str, cfg: AppConfig) -> bool needs { std.sys.Fs
     }
     let w_res = try std.sys.write_text(path, txt)
     w_res.is_ok()
+}
+
+/// Case-insensitive glob matching supporting `*` (0 or more chars) and `?` (single char)
+/// using iterative two-pointer backtracking (no recursion, O(N*M) worst case, zero panics).
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pat_low = ascii_lower(pattern)
+    let txt_low = ascii_lower(text)
+    let pat: Vec<std.text.Char> = []
+    for c in pat_low.chars() {
+        pat.push(c)
+    }
+    let txt: Vec<std.text.Char> = []
+    for c in txt_low.chars() {
+        txt.push(c)
+    }
+    let pi = 0u64
+    let ti = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti = 0u64
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == 0x3Fu32 || pat[pi] == txt[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < pat.len() && pat[pi] == 0x2Au32 {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat[pi] == 0x2Au32 {
+        pi += 1
+    }
+    pi == pat.len()
+}
+
+/// Returns `true` if `context_name` is non-empty and matches any glob pattern in `patterns`.
+pub fn context_matches_readonly_pattern(patterns: Vec<str>, context_name: str) -> bool {
+    if context_name.is_empty() {
+        return false
+    }
+    for i in 0u64..patterns.len() {
+        if glob_match(patterns[i], context_name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `cfg.read_only` is enabled or `context_name` matches any `cfg.readonly_contexts` glob.
+pub fn context_is_readonly(cfg: AppConfig, context_name: str) -> bool {
+    cfg.read_only || context_matches_readonly_pattern(cfg.readonly_contexts, context_name)
 }

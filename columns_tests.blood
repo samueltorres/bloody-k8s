@@ -120,12 +120,16 @@ test "project_object populates typed sort_keys, Job status/tones, ConfigMap bina
         ],
     )
     let pod_row = project_object(pod_kind, pod_obj, 0u64, false, now)
-    // Columns: NAME(0), READY(1), STATUS(2), RESTARTS(3), IP(4), NODE(5), AGE(6)
+    // Columns: NAME(0), READY(1), STATUS(2), RESTARTS(3), IP(4), NODE(5), CPU(6), MEM(7), AGE(8)
     assert pod_row.sort_keys.len() == pod_row.cells.len()
     assert pod_row.sort_keys[1] == SortKey.Num { val: 1i64 }
     assert pod_row.sort_keys[3] == SortKey.Num { val: 14i64 }
+    assert pod_row.cells[6] == "-"
+    assert pod_row.cells[7] == "-"
+    assert pod_row.sort_keys[6] == SortKey.Num { val: -1i64 }
+    assert pod_row.sort_keys[7] == SortKey.Num { val: -1i64 }
     let expected_ts = parse_rfc3339_secs("2026-12-23T10:00:00Z") ?? 0i64
-    assert pod_row.sort_keys[6] == SortKey.Num { val: expected_ts }
+    assert pod_row.sort_keys[8] == SortKey.Num { val: expected_ts }
 
     // 2. Failed Job renders Failed with CellTone.Danger (never green Active)
     let job_kind = resolve_resource(cat, "jobs") ?? cat[0].clone()

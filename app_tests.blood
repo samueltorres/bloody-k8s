@@ -1529,3 +1529,194 @@ test "ContextSwitched clears cache and reloads, palette exact commands, :namespa
     let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
     assert st.overlay == OverlayMode.None
 }
+
+test "v0.2.0 fault-only Ctrl+Z, structured / filter, and demo CPU/MEM numeric sorting" {
+    let app = tui.TestApp.new<Msg>(140u16, 30u16)
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+
+    let total_pods = st.rows.len()
+    assert total_pods == 6u64
+
+    // Demo metrics populate CPU & MEM columns (indices 7 and 8 with all-namespaces NAMESPACE col)
+    let cpu_col_idx = find_col_index_by_title(st.cached_cols, "cpu")
+    let mem_col_idx = find_col_index_by_title(st.cached_cols, "mem")
+    let .Some(ci) = cpu_col_idx else {
+        assert false
+        return
+    }
+    let .Some(mi) = mem_col_idx else {
+        assert false
+        return
+    }
+    let has_populated_cpu = false
+    for i in 0u64..st.rows.len() {
+        if st.rows[i].name == "checkout-worker-6d4c9f-m8q2l" {
+            assert st.rows[i].cells[ci] == "620m"
+            assert st.rows[i].cells[mi] == "255Mi"
+            assert st.rows[i].sort_keys[ci] == SortKey.Num { val: 620i64 }
+            has_populated_cpu = true
+        }
+    }
+    assert has_populated_cpu
+
+    // Sort descending by CPU -> checkout-worker (620m) is first
+    st.table.sort = .Some(tui.kit.TableSort { col: ci, desc: true })
+    st.rebuild_rows()
+    assert st.rows[0].name == "checkout-worker-6d4c9f-m8q2l"
+    st.table.sort = .None
+    st.rebuild_rows()
+
+    // Ctrl+Z toggles fault-only filter (only Danger/Warn rows remain)
+    let _ = send_ctrl_key(mut app, mut st, 'z')
+    assert st.fault_only
+    assert st.rows.len() > 0u64 && st.rows.len() < total_pods
+    for i in 0u64..st.rows.len() {
+        assert row_is_fault(st.rows[i])
+    }
+    let _ = send_ctrl_key(mut app, mut st, 'z')
+    assert !st.fault_only
+    assert st.rows.len() == total_pods
+
+    // Structured '/' filter: "!Running" excludes healthy running pods
+    st.filter_query = "!Running"
+    st.rebuild_rows()
+    assert st.rows.len() > 0u64 && st.rows.len() < total_pods
+    for i in 0u64..st.rows.len() {
+        assert st.rows[i].name != "api-gateway-7f9b8c-x2k9p"
+    }
+
+    // Structured '/' filter: "restarts>3" isolates checkout-worker (14 restarts)
+    st.filter_query = "restarts>3"
+    st.rebuild_rows()
+    assert st.rows.len() == 1u64
+    assert st.rows[0].name == "checkout-worker-6d4c9f-m8q2l"
+}
+
+test "v0.2.0 CRD drill-down, port-forward lifecycle, shell/edit guardrails, and filterable help" {
+    let app = tui.TestApp.new<Msg>(140u16, 30u16)
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+
+    // 1. CRD drill-down: :crd -> Enter jumps to Kustomization -> Backspace returns to CRDs
+    let _ = st.run_command("crd")
+    assert st.active_kind.api_resource.plural == "customresourcedefinitions"
+    assert st.rows.len() >= 2u64
+    let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+    assert st.active_kind.api_resource.plural == "kustomizations"
+    assert st.view_mode == ViewMode.Table
+    let _ = send_key(mut app, mut st, terminal.KEY_BACKSPACE)
+    assert st.active_kind.api_resource.plural == "customresourcedefinitions"
+
+    // 2. Port-forward picker ('f') -> Enter starts forward -> 'F' opens PortForwards -> 'd' stops
+    let _ = st.run_command("pods")
+    assert st.active_kind.api_resource.plural == "pods"
+    let _ = send_key(mut app, mut st, 'f')
+    assert st.overlay == OverlayMode.PortForwardPicker
+    assert st.pf_picker_ports.len() >= 2u64
+    let _ = send_key(mut app, mut st, terminal.KEY_ENTER)
+    assert st.overlay == OverlayMode.None
+    assert st.active_port_forwards.len() == 1u64
+    assert st.active_port_forwards[0].local_port == 8080u16
+    assert st.active_port_forwards[0].demo
+
+    let _ = send_key(mut app, mut st, 'F')
+    assert st.view_mode == ViewMode.PortForwards
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    let _ = send_key(mut app, mut st, 'd')
+    assert st.active_port_forwards.is_empty()
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert st.view_mode == ViewMode.Table
+
+    // 3. 'E' (shell) and 'e' (edit) blocked in read-only mode
+    st.read_only = true
+    let _ = send_key(mut app, mut st, 'E')
+    assert st.pending_shell_cmd.is_none()
+    assert st.toast is .Some(t1) && t1.text.contains("Read-only")
+    let _ = send_key(mut app, mut st, 'e')
+    assert st.pending_shell_cmd.is_none()
+    assert st.toast is .Some(t2) && t2.text.contains("Read-only")
+
+    // 4. Filterable Help modal: '?' -> '/' -> type "triage" -> Esc clears filter -> Esc closes
+    let _ = send_key(mut app, mut st, '?')
+    assert st.overlay == OverlayMode.Help
+    let _ = send_key(mut app, mut st, '/')
+    assert st.help_filtering
+    let _ = send_key(mut app, mut st, 't')
+    let _ = send_key(mut app, mut st, 'r')
+    let _ = send_key(mut app, mut st, 'i')
+    let _ = send_key(mut app, mut st, 'a')
+    let _ = send_key(mut app, mut st, 'g')
+    let _ = send_key(mut app, mut st, 'e')
+    assert st.help_filter == "triage"
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    // Esc clears non-empty filter while in help_filtering
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert st.help_filter.is_empty()
+    assert st.overlay == OverlayMode.Help
+    // Esc exits help_filtering, then Esc closes Help modal
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert !st.help_filtering
+    let _ = send_key(mut app, mut st, terminal.KEY_ESCAPE)
+    assert st.overlay == OverlayMode.None
+}
+
+test "v0.2.0 per-context readonly_contexts policy and CLI subcommands/flags" {
+    // 1. Live ContextSwitched enforces readonly_contexts unless write_override or read_only_locked
+    let live = AppState.new(false, false, .None, .Some("pods"), "dev-cluster", 0)
+    live.readonly_contexts = ["prod-*", "*-production"]
+    live.pending_cmds.clear()
+
+    let _ = handle_msg(mut live, Msg.Backend {
+        reply: BackendReply.ContextSwitched { context_name: "prod-us-east-1" },
+    })
+    assert live.read_only
+    let sent_ro = false
+    for i in 0u64..live.pending_cmds.len() {
+        if live.pending_cmds[i] is BackendCmd.SetReadOnly { read_only: true } {
+            sent_ro = true
+        }
+    }
+    assert sent_ro
+
+    // Switching back to dev-cluster disables read-only automatically
+    live.pending_cmds.clear()
+    let _ = handle_msg(mut live, Msg.Backend {
+        reply: BackendReply.ContextSwitched { context_name: "dev-cluster" },
+    })
+    assert !live.read_only
+
+    // With write_override = true, switching to prod-eu stays writable
+    live.write_override = true
+    let _ = handle_msg(mut live, Msg.Backend {
+        reply: BackendReply.ContextSwitched { context_name: "prod-eu" },
+    })
+    assert !live.read_only
+
+    // to_config preserves readonly_contexts
+    let exported = live.to_config()
+    assert exported.readonly_contexts.len() == 2u64
+    assert exported.readonly_contexts[0] == "prod-*"
+
+    // 2. CLI parsing for --write/-W, --version/-V, --check, info, completion
+    let o_write = parse_cli_args(["--write", "--check"])
+    assert o_write.error.is_none()
+    assert o_write.write_mode
+    assert o_write.check_only
+
+    let o_ver = parse_cli_args(["-V"])
+    assert o_ver.error.is_none()
+    assert o_ver.show_version
+
+    let o_info = parse_cli_args(["info", "-W"])
+    assert o_info.error.is_none()
+    assert o_info.show_info
+    assert o_info.write_mode
+
+    let o_comp = parse_cli_args(["completion", "zsh"])
+    assert o_comp.error.is_none()
+    assert o_comp.completion_shell == .Some("zsh")
+
+    let o_comp_err = parse_cli_args(["completion"])
+    assert o_comp_err.error.is_some()
+}

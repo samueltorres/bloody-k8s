@@ -1,0 +1,88 @@
+namespace bloody_k8s
+
+/// Converts a `CustomResourceDefinition` `DynamicObject` into a navigable `ResourceKind`.
+pub fn crd_object_to_resource_kind(obj: kube.DynamicObject) -> Option<ResourceKind> {
+    let spec = parse_obj_field(obj, "spec")?
+    let group = json_str(spec, "group") ?? ""
+    let scope_str = json_str(spec, "scope") ?? "Namespaced"
+    let scope = if scope_str == "Cluster" {
+        kube.Scope.Cluster
+    } else {
+        kube.Scope.Namespaced
+    }
+
+    let .Some(names_view) = spec.get_view("names") else {
+        return .None
+    }
+    let names = names_view.to_owned()
+    let plural = json_str(names, "plural") ?? ""
+    let kind = json_str(names, "kind") ?? ""
+    if plural.is_empty() || kind.is_empty() {
+        return .None
+    }
+
+    let singular_raw = json_str(names, "singular") ?? ""
+    let singular = if singular_raw.is_empty() {
+        ascii_lower(kind)
+    } else {
+        singular_raw
+    }
+
+    let short_names: Vec<str> = []
+    if names.get_view("shortNames") is .Some(sn) {
+        for i in 0u64..sn.len() {
+            if sn.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    if !s.is_empty() {
+                        short_names.push(s)
+                    }
+                }
+            }
+        }
+    }
+
+    let storage_ver = ""
+    let served_ver = ""
+    let first_ver = ""
+    if spec.get_view("versions") is .Some(versions) {
+        for i in 0u64..versions.len() {
+            if versions.at_view(i) is .Some(v) {
+                let vo = v.to_owned()
+                let name = json_str(vo, "name") ?? ""
+                if name.is_empty() {
+                    continue
+                }
+                if first_ver.is_empty() {
+                    first_ver = name.clone()
+                }
+                let is_storage = json_bool(vo, "storage") ?? false
+                let is_served = json_bool(vo, "served") ?? true
+                if is_storage && is_served && storage_ver.is_empty() {
+                    storage_ver = name.clone()
+                }
+                if is_served && served_ver.is_empty() {
+                    served_ver = name.clone()
+                }
+            }
+        }
+    }
+
+    let version = if !storage_ver.is_empty() {
+        storage_ver
+    } else if !served_ver.is_empty() {
+        served_ver
+    } else {
+        first_ver
+    }
+    if version.is_empty() {
+        return .None
+    }
+
+    .Some(ResourceKind {
+        api_resource: kube.ApiResource.new(group, version, kind, plural, scope),
+        singular,
+        short_names,
+        category: "crd",
+        is_crd: true,
+    })
+}

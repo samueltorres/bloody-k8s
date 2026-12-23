@@ -1,0 +1,164 @@
+namespace bloody_k8s
+
+priv fn make_test_row(
+    ns: str,
+    name: str,
+    cells: Vec<str>,
+    tones: Vec<CellTone>,
+) -> ResourceRow {
+    ResourceRow {
+        uid: "uid-$name",
+        r#namespace: ns.clone(),
+        name: name.clone(),
+        cells: cells.clone(),
+        tones: tones.clone(),
+        sort_keys: [],
+        search_key: "",
+        obj_idx: 0u64,
+    }
+}
+
+test "row_is_fault detects Danger and Warn tones" {
+    let ok_row = make_test_row(
+        "default",
+        "api-gateway",
+        ["default", "api-gateway", "1/1", "Running"],
+        [CellTone.Quiet, CellTone.Normal, CellTone.Ok, CellTone.Ok],
+    )
+    assert !row_is_fault(ok_row)
+
+    let warn_row = make_test_row(
+        "payments",
+        "billing-batch",
+        ["payments", "billing-batch", "0/1", "Pending"],
+        [CellTone.Quiet, CellTone.Normal, CellTone.Warn, CellTone.Normal],
+    )
+    assert row_is_fault(warn_row)
+
+    let danger_row = make_test_row(
+        "payments",
+        "checkout-worker",
+        ["payments", "checkout-worker", "0/1", "CrashLoopBackOff"],
+        [CellTone.Quiet, CellTone.Normal, CellTone.Normal, CellTone.Danger],
+    )
+    assert row_is_fault(danger_row)
+}
+
+test "parse_duration_secs handles simple, compound, and invalid durations" {
+    assert parse_duration_secs("30s") == .Some(30i64)
+    assert parse_duration_secs("5m") == .Some(300i64)
+    assert parse_duration_secs("2h") == .Some(7200i64)
+    assert parse_duration_secs("3d") == .Some(259200i64)
+    assert parse_duration_secs("1d4h") == .Some(100800i64)
+    assert parse_duration_secs("2h15m") == .Some(8100i64)
+    assert parse_duration_secs("10m5s") == .Some(605i64)
+    assert parse_duration_secs("  1w2d  ") == .Some(777600i64)
+
+    assert parse_duration_secs("") is .None
+    assert parse_duration_secs("   ") is .None
+    assert parse_duration_secs("42") is .None
+    assert parse_duration_secs("5x") is .None
+    assert parse_duration_secs("m") is .None
+    assert parse_duration_secs("-5s") is .None
+    assert parse_duration_secs("99999999999999999d") is .None
+}
+
+test "row_matches_filter supports plain text, AND terms, and negation" {
+    let cols: Vec<str> = ["NAMESPACE", "NAME", "READY", "STATUS", "RESTARTS", "AGE", "CPU", "MEM"]
+    let row = make_test_row(
+        "payments",
+        "checkout-worker-6d4c9f",
+        ["payments", "checkout-worker-6d4c9f", "0/1", "CrashLoopBackOff", "14 (2m)", "2h40m", "620m", "255Mi"],
+        [CellTone.Quiet, CellTone.Normal, CellTone.Danger, CellTone.Danger, CellTone.Danger, CellTone.Quiet, CellTone.Warn, CellTone.Normal],
+    )
+
+    assert row_matches_filter(row, cols, "")
+    assert row_matches_filter(row, cols, "   ")
+    assert row_matches_filter(row, cols, "checkout")
+    assert row_matches_filter(row, cols, "CHECKOUT payments")
+    assert !row_matches_filter(row, cols, "checkout default")
+    assert row_matches_filter(row, cols, "checkout !default")
+    assert !row_matches_filter(row, cols, "!checkout")
+}
+
+test "row_matches_filter supports column predicates, aliases, and wildcards" {
+    let cols: Vec<str> = ["NAMESPACE", "NAME", "READY", "STATUS", "RESTARTS", "AGE", "CPU", "MEM"]
+    let row = make_test_row(
+        "payments",
+        "checkout-worker-6d4c9f",
+        ["payments", "checkout-worker-6d4c9f", "0/1", "CrashLoopBackOff", "14 (2m)", "2h40m", "620m", "255Mi"],
+        [CellTone.Quiet, CellTone.Normal, CellTone.Danger, CellTone.Danger, CellTone.Danger, CellTone.Quiet, CellTone.Warn, CellTone.Normal],
+    )
+
+    // Aliases & exact / != / wildcard
+    assert row_matches_filter(row, cols, "ns=payments")
+    assert row_matches_filter(row, cols, "namespace=PAYMENTS")
+    assert row_matches_filter(row, cols, "ns!=default")
+    assert !row_matches_filter(row, cols, "ns!=payments")
+    assert row_matches_filter(row, cols, "st=CrashLoopBackOff")
+    assert row_matches_filter(row, cols, "st=crash*")
+    assert row_matches_filter(row, cols, "r=0/1")
+    assert !row_matches_filter(row, cols, "r=1/1")
+    assert row_matches_filter(row, cols, "!st=Running")
+
+    // Numeric comparisons on RESTARTS (stripping "(2m)")
+    assert row_matches_filter(row, cols, "rst>0")
+    assert row_matches_filter(row, cols, "restarts>=14")
+    assert !row_matches_filter(row, cols, "rst>14")
+    assert row_matches_filter(row, cols, "rst=14")
+    assert row_matches_filter(row, cols, "rst<20")
+    assert row_matches_filter(row, cols, "rst<=14")
+
+    // Duration comparisons on AGE
+    assert row_matches_filter(row, cols, "age>1h")
+    assert row_matches_filter(row, cols, "age>=2h40m")
+    assert row_matches_filter(row, cols, "age=160m")
+    assert !row_matches_filter(row, cols, "age>1d")
+    assert row_matches_filter(row, cols, "age<3h")
+
+    // Quantity comparisons on CPU and MEM
+    assert row_matches_filter(row, cols, "cpu>100m")
+    assert row_matches_filter(row, cols, "cpu<1")
+    assert !row_matches_filter(row, cols, "cpu>=1")
+    assert row_matches_filter(row, cols, "mem>128Mi")
+    assert row_matches_filter(row, cols, "mem<1Gi")
+    assert !row_matches_filter(row, cols, "mem>256Mi")
+
+    // Unparseable numeric comparison returns false
+    assert !row_matches_filter(row, cols, "st>5")
+    // Unknown column returns false
+    assert !row_matches_filter(row, cols, "unknown=foo")
+}
+
+test "row_matches_filter falls back to row.namespace and row.name when absent from col_titles" {
+    let cols: Vec<str> = ["STATUS", "AGE"]
+    let row = make_test_row(
+        "kube-system",
+        "coredns-5dd5756b68",
+        ["Running", "52d"],
+        [CellTone.Ok, CellTone.Quiet],
+    )
+    assert row_matches_filter(row, cols, "ns=kube-system")
+    assert row_matches_filter(row, cols, "name=coredns*")
+    assert !row_matches_filter(row, cols, "ns=default")
+}
+
+test "row_matches_filter supports /pattern/ with alternation, anchors, and wildcards" {
+    let cols: Vec<str> = ["NAMESPACE", "NAME", "STATUS"]
+    let row = make_test_row(
+        "default",
+        "api-gateway-7f9b8c-x2k9p",
+        ["default", "api-gateway-7f9b8c-x2k9p", "Running"],
+        [CellTone.Quiet, CellTone.Normal, CellTone.Ok],
+    )
+
+    assert row_matches_filter(row, cols, "/api|coredns/")
+    assert row_matches_filter(row, cols, "/^api-gateway/")
+    assert !row_matches_filter(row, cols, "/^gateway/")
+    assert row_matches_filter(row, cols, "/x2k9p$/")
+    assert !row_matches_filter(row, cols, "/gateway$/")
+    assert row_matches_filter(row, cols, "/^api*x2k9p$/")
+    assert row_matches_filter(row, cols, "/^running$/")
+    assert !row_matches_filter(row, cols, "!/api|coredns/")
+    assert row_matches_filter(row, cols, "!/payments|worker/")
+}

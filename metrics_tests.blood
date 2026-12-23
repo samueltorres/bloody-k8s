@@ -1,0 +1,132 @@
+namespace bloody_k8s
+
+test "parse_cpu_to_milli handles nanocores, microcores, millicores, cores, and invalid inputs" {
+    assert parse_cpu_to_milli("12500000n") == .Some(12i64)
+    assert parse_cpu_to_milli("500000000n") == .Some(500i64)
+    assert parse_cpu_to_milli("0n") == .Some(0i64)
+    assert parse_cpu_to_milli("250000u") == .Some(250i64)
+    assert parse_cpu_to_milli("42m") == .Some(42i64)
+    assert parse_cpu_to_milli("0") == .Some(0i64)
+    assert parse_cpu_to_milli("1") == .Some(1000i64)
+    assert parse_cpu_to_milli("2.5") == .Some(2500i64)
+    assert parse_cpu_to_milli("0.125") == .Some(125i64)
+
+    assert parse_cpu_to_milli("") is .None
+    assert parse_cpu_to_milli(".") is .None
+    assert parse_cpu_to_milli("-5m") is .None
+    assert parse_cpu_to_milli("10Gi") is .None
+    assert parse_cpu_to_milli("99999999999999999") is .None
+}
+
+test "parse_mem_to_bytes handles binary, decimal, raw bytes, and overflow" {
+    assert parse_mem_to_bytes("0") == .Some(0i64)
+    assert parse_mem_to_bytes("512") == .Some(512i64)
+    assert parse_mem_to_bytes("512B") == .Some(512i64)
+    assert parse_mem_to_bytes("1Ki") == .Some(1_024i64)
+    assert parse_mem_to_bytes("256Mi") == .Some(268_435_456i64)
+    assert parse_mem_to_bytes("1Gi") == .Some(1_073_741_824i64)
+    assert parse_mem_to_bytes("1.5Gi") == .Some(1_610_612_736i64)
+    assert parse_mem_to_bytes("1Ti") == .Some(1_099_511_627_776i64)
+    assert parse_mem_to_bytes("10K") == .Some(10_000i64)
+    assert parse_mem_to_bytes("2M") == .Some(2_000_000i64)
+    assert parse_mem_to_bytes("3G") == .Some(3_000_000_000i64)
+    assert parse_mem_to_bytes("1T") == .Some(1_000_000_000_000i64)
+
+    assert parse_mem_to_bytes("") is .None
+    assert parse_mem_to_bytes(".") is .None
+    assert parse_mem_to_bytes("-10Mi") is .None
+    assert parse_mem_to_bytes("100m") is .None
+    assert parse_mem_to_bytes("9000000Ti") is .None
+}
+
+test "parse_pod_metrics_json sums container usage and keys by ns/name" {
+    let raw = "{\"kind\":\"PodMetricsList\",\"apiVersion\":\"metrics.k8s.io/v1beta1\",\"items\":[{\"metadata\":{\"name\":\"web-1\",\"namespace\":\"default\"},\"containers\":[{\"name\":\"app\",\"usage\":{\"cpu\":\"125000000n\",\"memory\":\"128Mi\"}},{\"name\":\"sidecar\",\"usage\":{\"cpu\":\"25000u\",\"memory\":\"32Mi\"}}]},{\"metadata\":{\"name\":\"coredns-1\",\"namespace\":\"kube-system\"},\"containers\":[{\"name\":\"coredns\",\"usage\":{\"cpu\":\"15m\",\"memory\":\"24Mi\"}}]}]}"
+    let m = parse_pod_metrics_json(raw)
+    assert m.len() == 2u64
+
+    let web = m.lookup("default/web-1")
+    assert web == .Some(MetricUsage { cpu_milli: 150i64, mem_bytes: 160i64 * 1_048_576i64 })
+
+    let dns = m.lookup("kube-system/coredns-1")
+    assert dns == .Some(MetricUsage { cpu_milli: 15i64, mem_bytes: 24i64 * 1_048_576i64 })
+
+    // Invalid JSON yields empty map
+    assert parse_pod_metrics_json("not json").len() == 0u64
+}
+
+test "parse_node_metrics_json parses node usage keyed by node name" {
+    let raw = "{\"kind\":\"NodeMetricsList\",\"apiVersion\":\"metrics.k8s.io/v1beta1\",\"items\":[{\"metadata\":{\"name\":\"worker-1\"},\"usage\":{\"cpu\":\"1850m\",\"memory\":\"6Gi\"}},{\"metadata\":{\"name\":\"worker-2\"},\"usage\":{\"cpu\":\"2\",\"memory\":\"4096Mi\"}}]}"
+    let m = parse_node_metrics_json(raw)
+    assert m.len() == 2u64
+
+    assert m.lookup("worker-1") == .Some(MetricUsage { cpu_milli: 1850i64, mem_bytes: 6i64 * 1_073_741_824i64 })
+    assert m.lookup("worker-2") == .Some(MetricUsage { cpu_milli: 2000i64, mem_bytes: 4i64 * 1_073_741_824i64 })
+    assert parse_node_metrics_json("{}").len() == 0u64
+}
+
+test "format_cpu_milli and format_mem_bytes format across all ranges" {
+    assert format_cpu_milli(-1i64) == "-"
+    assert format_cpu_milli(0i64) == "0m"
+    assert format_cpu_milli(42i64) == "42m"
+    assert format_cpu_milli(999i64) == "999m"
+    assert format_cpu_milli(1000i64) == "1.0"
+    assert format_cpu_milli(1250i64) == "1.2"
+    assert format_cpu_milli(6400i64) == "6.4"
+
+    assert format_mem_bytes(-1i64) == "-"
+    assert format_mem_bytes(0i64) == "0B"
+    assert format_mem_bytes(512i64) == "512B"
+    assert format_mem_bytes(4096i64) == "4Ki"
+    assert format_mem_bytes(256i64 * 1_048_576i64) == "256Mi"
+    assert format_mem_bytes(1_073_741_824i64) == "1.0Gi"
+    assert format_mem_bytes(1_610_612_736i64) == "1.5Gi"
+}
+
+test "tone_for_cpu_milli and tone_for_mem_bytes distinguish pod and node thresholds" {
+    // Pod CPU
+    assert tone_for_cpu_milli(-1i64, false) == CellTone.Quiet
+    assert tone_for_cpu_milli(200i64, false) == CellTone.Normal
+    assert tone_for_cpu_milli(500i64, false) == CellTone.Warn
+    assert tone_for_cpu_milli(1000i64, false) == CellTone.Danger
+
+    // Node CPU
+    assert tone_for_cpu_milli(-1i64, true) == CellTone.Quiet
+    assert tone_for_cpu_milli(1500i64, true) == CellTone.Normal
+    assert tone_for_cpu_milli(3000i64, true) == CellTone.Warn
+    assert tone_for_cpu_milli(6000i64, true) == CellTone.Danger
+
+    // Pod MEM
+    assert tone_for_mem_bytes(-1i64, false) == CellTone.Quiet
+    assert tone_for_mem_bytes(256i64 * 1_048_576i64, false) == CellTone.Normal
+    assert tone_for_mem_bytes(536_870_912i64, false) == CellTone.Warn
+    assert tone_for_mem_bytes(1_073_741_824i64, false) == CellTone.Danger
+
+    // Node MEM
+    assert tone_for_mem_bytes(-1i64, true) == CellTone.Quiet
+    assert tone_for_mem_bytes(4i64 * 1_073_741_824i64, true) == CellTone.Normal
+    assert tone_for_mem_bytes(6_442_450_944i64, true) == CellTone.Warn
+    assert tone_for_mem_bytes(12_884_901_888i64, true) == CellTone.Danger
+}
+
+test "ClusterMetrics.empty and demo_cluster_metrics cover all demo pods and nodes" {
+    let empty = ClusterMetrics.empty()
+    assert !empty.available
+    assert empty.pods.len() == 0u64
+    assert empty.nodes.len() == 0u64
+
+    let demo = demo_cluster_metrics()
+    assert demo.available
+    assert demo.pods.len() == 6u64
+    assert demo.nodes.len() == 3u64
+
+    assert demo.pods.contains("default/api-gateway-7f9b8c-x2k9p")
+    assert demo.pods.contains("payments/checkout-worker-6d4c9f-m8q2l")
+    assert demo.pods.contains("payments/ledger-sync-5b7a1d-9p4rv")
+    assert demo.pods.contains("payments/billing-batch-8c2e4f-7w1zt")
+    assert demo.pods.contains("kube-system/coredns-5dd5756b68-k9r2v")
+    assert demo.pods.contains("flux-system/kustomize-controller-7c4d8b-2x5np")
+
+    assert demo.nodes.contains("control-plane-1")
+    assert demo.nodes.contains("worker-east-1")
+    assert demo.nodes.contains("worker-east-2")
+}

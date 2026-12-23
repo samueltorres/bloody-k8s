@@ -1,0 +1,420 @@
+namespace bloody_k8s
+
+/// Returns `true` if any cell tone in `row.tones` is `Danger` or `Warn`.
+pub fn row_is_fault(row: ResourceRow) -> bool {
+    for i in 0u64..row.tones.len() {
+        let t = row.tones[i]
+        if t == CellTone.Danger || t == CellTone.Warn {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses compact Kubernetes durations such as `"30s"`, `"5m"`, `"2h"`, `"3d"`, `"1d4h"`,
+/// `"2h15m"`, or `"10m5s"` into total seconds. Returns `.None` if empty, invalid, or overflowing.
+pub fn parse_duration_secs(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let total = 0i64
+    let i = 0u64
+    let len = s.len()
+    let segments = 0u64
+
+    while i < len {
+        let num = 0i64
+        let digits = 0u64
+        while i < len {
+            let b = s.byte(i)
+            if b >= 0x30u8 && b <= 0x39u8 {
+                let d = (b - 0x30u8).to_i64()
+                if num > (std.i64.MAX - d) / 10i64 {
+                    return .None
+                }
+                num = num * 10i64 + d
+                digits += 1
+                i += 1
+            } else {
+                break
+            }
+        }
+        if digits == 0u64 || i >= len {
+            return .None
+        }
+        let unit = s.byte(i)
+        i += 1
+        let mult = if unit == 0x73u8 {
+            // 's'
+            1i64
+        } else if unit == 0x6Du8 {
+            // 'm'
+            60i64
+        } else if unit == 0x68u8 {
+            // 'h'
+            3600i64
+        } else if unit == 0x64u8 {
+            // 'd'
+            86400i64
+        } else if unit == 0x77u8 {
+            // 'w'
+            604800i64
+        } else if unit == 0x79u8 {
+            // 'y'
+            31536000i64
+        } else {
+            return .None
+        }
+        if num > std.i64.MAX / mult {
+            return .None
+        }
+        let seg = num * mult
+        if total > std.i64.MAX - seg {
+            return .None
+        }
+        total += seg
+        segments += 1
+    }
+
+    if segments == 0u64 {
+        .None
+    } else {
+        .Some(total)
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum PredOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+priv struct ParsedPred {
+    key: str,
+    op: PredOp,
+    rhs: str,
+}
+
+priv fn parse_col_pred(term: str) -> Option<ParsedPred> {
+    if term.starts_with("/") {
+        return .None
+    }
+    let len = term.len()
+    let i = 0u64
+    while i < len {
+        let b = term.byte(i)
+        if b == 0x3Eu8 {
+            // '>' or '>='
+            let op_len = if i + 1u64 < len && term.byte(i + 1u64) == 0x3Du8 { 2u64 } else { 1u64 }
+            let op = if op_len == 2u64 { PredOp.Ge } else { PredOp.Gt }
+            if i == 0u64 || i + op_len >= len {
+                return .None
+            }
+            let lhs_v: view str = term[0..i]
+            let rhs_v: view str = term[(i + op_len)..len]
+            return .Some(ParsedPred { key: lhs_v.to_owned(), op, rhs: rhs_v.to_owned() })
+        }
+        if b == 0x3Cu8 {
+            // '<' or '<='
+            let op_len = if i + 1u64 < len && term.byte(i + 1u64) == 0x3Du8 { 2u64 } else { 1u64 }
+            let op = if op_len == 2u64 { PredOp.Le } else { PredOp.Lt }
+            if i == 0u64 || i + op_len >= len {
+                return .None
+            }
+            let lhs_v: view str = term[0..i]
+            let rhs_v: view str = term[(i + op_len)..len]
+            return .Some(ParsedPred { key: lhs_v.to_owned(), op, rhs: rhs_v.to_owned() })
+        }
+        if b == 0x21u8 && i + 1u64 < len && term.byte(i + 1u64) == 0x3Du8 {
+            // '!='
+            if i == 0u64 || i + 2u64 >= len {
+                return .None
+            }
+            let lhs_v: view str = term[0..i]
+            let rhs_v: view str = term[(i + 2u64)..len]
+            return .Some(ParsedPred { key: lhs_v.to_owned(), op: PredOp.Ne, rhs: rhs_v.to_owned() })
+        }
+        if b == 0x3Du8 {
+            // '='
+            if i == 0u64 || i + 1u64 >= len {
+                return .None
+            }
+            let lhs_v: view str = term[0..i]
+            let rhs_v: view str = term[(i + 1u64)..len]
+            return .Some(ParsedPred { key: lhs_v.to_owned(), op: PredOp.Eq, rhs: rhs_v.to_owned() })
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn resolve_col_alias(lower_key: str) -> str {
+    if lower_key == "ns" {
+        "namespace"
+    } else if lower_key == "st" {
+        "status"
+    } else if lower_key == "rst" {
+        "restarts"
+    } else if lower_key == "r" {
+        "ready"
+    } else {
+        lower_key.clone()
+    }
+}
+
+priv fn lookup_col_value(row: ResourceRow, col_titles: Vec<str>, col_key: str) -> Option<str> {
+    for i in 0u64..col_titles.len() {
+        if ascii_lower(col_titles[i]) == col_key {
+            if i < row.cells.len() {
+                return .Some(row.cells[i].clone())
+            }
+            return .None
+        }
+    }
+    if col_key == "namespace" {
+        return .Some(row.r#namespace.clone())
+    }
+    if col_key == "name" {
+        return .Some(row.name.clone())
+    }
+    .None
+}
+
+/// Parses an integer, stripping trailing `" (...)"` annotations such as `"14 (2m)"`.
+priv fn parse_leading_i64(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let head = if (try s.find(" (")) is .Ok(pos) {
+        let h_v: view str = s[0..pos]
+        h_v.to_owned().trim()
+    } else {
+        s
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(head)
+    parsed
+}
+
+/// Parses a Kubernetes quantity to canonical milli-units, also accepting a trailing `"B"` byte suffix.
+priv fn parse_qty_milli(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if parse_k8s_quantity_milli(s) is .Some(v) {
+        return .Some(v)
+    }
+    if s.len() > 1u64 && s.ends_with("B") {
+        let prefix_v: view str = s[0..(s.len() - 1u64)]
+        return parse_k8s_quantity_milli(prefix_v.to_owned())
+    }
+    .None
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> i64 {
+    if a < b {
+        -1i64
+    } else if a > b {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+/// Compares two cell/filter values numerically as leading integers, compact durations, or K8s quantities.
+priv fn compare_numeric(lhs: str, rhs: str) -> Option<i64> {
+    if parse_leading_i64(lhs) is .Some(a) {
+        if parse_leading_i64(rhs) is .Some(b) {
+            return .Some(cmp_i64(a, b))
+        }
+    }
+    if parse_duration_secs(lhs) is .Some(a) {
+        if parse_duration_secs(rhs) is .Some(b) {
+            return .Some(cmp_i64(a, b))
+        }
+    }
+    if parse_qty_milli(lhs) is .Some(a) {
+        if parse_qty_milli(rhs) is .Some(b) {
+            return .Some(cmp_i64(a, b))
+        }
+    }
+    .None
+}
+
+/// Glob matcher where `*` matches zero or more bytes.
+priv fn wildcard_match(text: str, pattern: str) -> bool {
+    let ti = 0u64
+    let pi = 0u64
+    let tlen = text.len()
+    let plen = pattern.len()
+    let star_pi: Option<u64> = .None
+    let star_ti = 0u64
+
+    while ti < tlen {
+        if pi < plen && pattern.byte(pi) == 0x2Au8 {
+            // '*'
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if pi < plen && pattern.byte(pi) == text.byte(ti) {
+            ti += 1
+            pi += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1u64
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+
+    while pi < plen && pattern.byte(pi) == 0x2Au8 {
+        pi += 1
+    }
+    pi == plen
+}
+
+priv fn match_pattern_alt(haystack_lower: str, alt_lower: str) -> bool {
+    let anchored_start = alt_lower.starts_with("^")
+    let anchored_end = alt_lower.ends_with("$")
+    let start_idx = if anchored_start { 1u64 } else { 0u64 }
+    let end_idx = if anchored_end && alt_lower.len() > start_idx {
+        alt_lower.len() - 1u64
+    } else {
+        alt_lower.len()
+    }
+    let core_v: view str = alt_lower[start_idx..end_idx]
+    let core = core_v.to_owned()
+
+    if core.is_empty() {
+        if anchored_start && anchored_end {
+            return haystack_lower.is_empty()
+        }
+        return true
+    }
+
+    if anchored_start && anchored_end {
+        wildcard_match(haystack_lower, core)
+    } else if anchored_start {
+        wildcard_match(haystack_lower, "$core*")
+    } else if anchored_end {
+        wildcard_match(haystack_lower, "*$core")
+    } else if !core.contains("*") {
+        haystack_lower.contains(core)
+    } else {
+        wildcard_match(haystack_lower, "*$core*")
+    }
+}
+
+priv fn match_regex_str(haystack: str, pat: str) -> bool {
+    let hay_low = ascii_lower(haystack)
+    let alts = pat.split("|")
+    for i in 0u64..alts.len() {
+        if match_pattern_alt(hay_low, ascii_lower(alts[i])) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn match_regex_row(row: ResourceRow, pat: str) -> bool {
+    if match_regex_str(row.name, pat) || match_regex_str(row.r#namespace, pat) {
+        return true
+    }
+    for i in 0u64..row.cells.len() {
+        if match_regex_str(row.cells[i], pat) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn match_plain_row(row: ResourceRow, term: str) -> bool {
+    let needle = ascii_lower(term)
+    if ascii_lower(row.name).contains(needle) || ascii_lower(row.r#namespace).contains(needle) {
+        return true
+    }
+    for i in 0u64..row.cells.len() {
+        if ascii_lower(row.cells[i]).contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn values_equal(cell_val: str, rhs: str) -> bool {
+    let rhs_low = ascii_lower(rhs.trim())
+    let cell_low = ascii_lower(cell_val.trim())
+    if rhs_low.contains("*") {
+        return wildcard_match(cell_low, rhs_low)
+    }
+    if cell_low == rhs_low {
+        return true
+    }
+    if compare_numeric(cell_val, rhs) is .Some(ord) {
+        return ord == 0i64
+    }
+    false
+}
+
+priv fn eval_term(row: ResourceRow, col_titles: Vec<str>, term: str) -> bool {
+    if parse_col_pred(term) is .Some(pred) {
+        let key = resolve_col_alias(ascii_lower(pred.key))
+        let .Some(cell_val) = lookup_col_value(row, col_titles, key) else {
+            return false
+        }
+        return match pred.op {
+            PredOp.Eq => values_equal(cell_val, pred.rhs),
+            PredOp.Ne => !values_equal(cell_val, pred.rhs),
+            PredOp.Gt => if compare_numeric(cell_val, pred.rhs) is .Some(ord) { ord > 0i64 } else { false },
+            PredOp.Ge => if compare_numeric(cell_val, pred.rhs) is .Some(ord) { ord >= 0i64 } else { false },
+            PredOp.Lt => if compare_numeric(cell_val, pred.rhs) is .Some(ord) { ord < 0i64 } else { false },
+            PredOp.Le => if compare_numeric(cell_val, pred.rhs) is .Some(ord) { ord <= 0i64 } else { false },
+        }
+    }
+
+    if term.starts_with("/") && term.ends_with("/") && term.len() > 2u64 {
+        let pat_v: view str = term[1u64..(term.len() - 1u64)]
+        return match_regex_row(row, pat_v.to_owned())
+    }
+
+    match_plain_row(row, term)
+}
+
+/// Evaluates a rich filter query against a `ResourceRow`.
+///
+/// Supports space-separated AND terms, `!` negation, column predicates (`=`, `!=`, `>`, `>=`,
+/// `<`, `<=` with aliases `ns`, `st`, `rst`, `r`), `/pattern/` matching (`|`, `^`, `$`, `*`),
+/// and plain case-insensitive substring matching.
+pub fn row_matches_filter(row: ResourceRow, col_titles: Vec<str>, query: str) -> bool {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let terms = trimmed.split(" ")
+    for i in 0u64..terms.len() {
+        let term = terms[i]
+        if term.is_empty() {
+            continue
+        }
+        let negate = term.starts_with("!") && term.len() > 1u64
+        let body = if negate {
+            let b_v: view str = term[1u64..term.len()]
+            b_v.to_owned()
+        } else {
+            term.clone()
+        }
+        let matched = eval_term(row, col_titles, body)
+        let ok = if negate { !matched } else { matched }
+        if !ok {
+            return false
+        }
+    }
+    true
+}

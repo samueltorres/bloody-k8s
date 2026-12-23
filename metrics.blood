@@ -1,0 +1,341 @@
+namespace bloody_k8s
+
+/// Aggregated CPU (millicores) and memory (bytes) usage for a pod or node.
+@derive(Copy, std.Eq, std.Show)
+pub struct MetricUsage {
+    pub cpu_milli: i64,
+    pub mem_bytes: i64,
+}
+
+/// Snapshot of cluster pod and node metrics from `metrics.k8s.io/v1beta1`.
+@derive(std.Eq, std.Show)
+pub struct ClusterMetrics {
+    pub pods: Map<str, MetricUsage>,
+    pub nodes: Map<str, MetricUsage>,
+    pub available: bool,
+}
+
+/// Returns an empty, unavailable `ClusterMetrics` snapshot.
+pub fn ClusterMetrics.empty() -> ClusterMetrics {
+    ClusterMetrics {
+        pods: Map.new(),
+        nodes: Map.new(),
+        available: false,
+    }
+}
+
+priv struct SplitNum {
+    whole: i64,
+    frac_milli: i64,
+    suffix: str,
+}
+
+/// Splits a non-negative decimal quantity string into `(whole, frac_milli, suffix)`.
+priv fn split_nonneg_quantity(raw: str) -> Option<SplitNum> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let i = 0u64
+    let len = s.len()
+    let whole = 0i64
+    let has_digit = false
+
+    while i < len {
+        let b = s.byte(i)
+        if b >= 0x30u8 && b <= 0x39u8 {
+            let d = (b - 0x30u8).to_i64()
+            if whole > (std.i64.MAX - d) / 10i64 {
+                return .None
+            }
+            whole = whole * 10i64 + d
+            has_digit = true
+            i += 1
+        } else {
+            break
+        }
+    }
+
+    let frac_milli = 0i64
+    if i < len && s.byte(i) == 0x2Eu8 {
+        i += 1
+        let scale = 100i64
+        while i < len {
+            let b = s.byte(i)
+            if b >= 0x30u8 && b <= 0x39u8 {
+                has_digit = true
+                if scale >= 1i64 {
+                    let d = (b - 0x30u8).to_i64()
+                    frac_milli += d * scale
+                    scale = scale / 10i64
+                }
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    if !has_digit {
+        return .None
+    }
+
+    let suf_v: view str = s[i..len]
+    .Some(SplitNum { whole, frac_milli, suffix: suf_v.to_owned() })
+}
+
+/// Parses a Kubernetes CPU quantity (`"12500000n"`, `"250000u"`, `"42m"`, `"1"`, `"0.5"`)
+/// into millicores (`i64`). Overflow-safe; returns `.None` on invalid input.
+pub fn parse_cpu_to_milli(raw: str) -> Option<i64> {
+    let .Some(parts) = split_nonneg_quantity(raw) else { return .None }
+    if parts.suffix == "n" {
+        return .Some(parts.whole / 1_000_000i64)
+    }
+    if parts.suffix == "u" {
+        return .Some(parts.whole / 1_000i64)
+    }
+    if parts.suffix == "m" {
+        return .Some(parts.whole)
+    }
+    if parts.suffix.is_empty() {
+        if parts.whole > std.i64.MAX / 1_000i64 {
+            return .None
+        }
+        let base = parts.whole * 1_000i64
+        if base > std.i64.MAX - parts.frac_milli {
+            return .None
+        }
+        return .Some(base + parts.frac_milli)
+    }
+    .None
+}
+
+/// Parses a Kubernetes memory quantity (`Ki`, `Mi`, `Gi`, `Ti`, `K`/`k`, `M`, `G`, `T`, or raw bytes)
+/// into bytes (`i64`). Overflow-safe; returns `.None` on invalid input.
+pub fn parse_mem_to_bytes(raw: str) -> Option<i64> {
+    let .Some(parts) = split_nonneg_quantity(raw) else { return .None }
+    let factor = if parts.suffix.is_empty() || parts.suffix == "B" {
+        1i64
+    } else if parts.suffix == "Ki" {
+        1_024i64
+    } else if parts.suffix == "Mi" {
+        1_048_576i64
+    } else if parts.suffix == "Gi" {
+        1_073_741_824i64
+    } else if parts.suffix == "Ti" {
+        1_099_511_627_776i64
+    } else if parts.suffix == "K" || parts.suffix == "k" {
+        1_000i64
+    } else if parts.suffix == "M" {
+        1_000_000i64
+    } else if parts.suffix == "G" {
+        1_000_000_000i64
+    } else if parts.suffix == "T" {
+        1_000_000_000_000i64
+    } else {
+        return .None
+    }
+
+    if parts.whole > std.i64.MAX / factor {
+        return .None
+    }
+    let whole_bytes = parts.whole * factor
+    let frac_bytes = if parts.frac_milli > 0i64 {
+        (factor / 1_000i64) * parts.frac_milli + ((factor % 1_000i64) * parts.frac_milli) / 1_000i64
+    } else {
+        0i64
+    }
+    if whole_bytes > std.i64.MAX - frac_bytes {
+        return .None
+    }
+    .Some(whole_bytes + frac_bytes)
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Parses a `metrics.k8s.io/v1beta1` `PodMetricsList` JSON payload into a map keyed by `"$ns/$name"`.
+pub fn parse_pod_metrics_json(raw: str) -> Map<str, MetricUsage> {
+    let out: Map<str, MetricUsage> = Map.new()
+    let parsed = try std.json.Value.parse(raw)
+    let .Ok(root) = parsed else { return out }
+    let .Some(items) = root.get_view("items") else { return out }
+
+    for i in 0u64..items.len() {
+        let .Some(item) = items.at_view(i) else { continue }
+        let .Some(meta) = item.get_view("metadata") else { continue }
+        let name = if meta.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+        if name.is_empty() {
+            continue
+        }
+        let ns = if meta.get_view("namespace") is .Some(n) { n.as_str() ?? "" } else { "" }
+
+        let total_cpu = 0i64
+        let total_mem = 0i64
+        if item.get_view("containers") is .Some(containers) {
+            for ci in 0u64..containers.len() {
+                let .Some(c) = containers.at_view(ci) else { continue }
+                let .Some(usage) = c.get_view("usage") else { continue }
+                if usage.get_view("cpu") is .Some(cpu_v) {
+                    if cpu_v.as_str() is .Some(cpu_s) {
+                        if parse_cpu_to_milli(cpu_s) is .Some(m) {
+                            total_cpu = sat_add_i64(total_cpu, m)
+                        }
+                    }
+                }
+                if usage.get_view("memory") is .Some(mem_v) {
+                    if mem_v.as_str() is .Some(mem_s) {
+                        if parse_mem_to_bytes(mem_s) is .Some(b) {
+                            total_mem = sat_add_i64(total_mem, b)
+                        }
+                    }
+                }
+            }
+        }
+        out.insert("$ns/$name", MetricUsage { cpu_milli: total_cpu, mem_bytes: total_mem })
+    }
+    out
+}
+
+/// Parses a `metrics.k8s.io/v1beta1` `NodeMetricsList` JSON payload into a map keyed by node name.
+pub fn parse_node_metrics_json(raw: str) -> Map<str, MetricUsage> {
+    let out: Map<str, MetricUsage> = Map.new()
+    let parsed = try std.json.Value.parse(raw)
+    let .Ok(root) = parsed else { return out }
+    let .Some(items) = root.get_view("items") else { return out }
+
+    for i in 0u64..items.len() {
+        let .Some(item) = items.at_view(i) else { continue }
+        let .Some(meta) = item.get_view("metadata") else { continue }
+        let name = if meta.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+        if name.is_empty() {
+            continue
+        }
+
+        let cpu = 0i64
+        let mem = 0i64
+        if item.get_view("usage") is .Some(usage) {
+            if usage.get_view("cpu") is .Some(cpu_v) {
+                if cpu_v.as_str() is .Some(cpu_s) {
+                    cpu = parse_cpu_to_milli(cpu_s) ?? 0i64
+                }
+            }
+            if usage.get_view("memory") is .Some(mem_v) {
+                if mem_v.as_str() is .Some(mem_s) {
+                    mem = parse_mem_to_bytes(mem_s) ?? 0i64
+                }
+            }
+        }
+        out.insert(name, MetricUsage { cpu_milli: cpu, mem_bytes: mem })
+    }
+    out
+}
+
+/// Formats millicores as `"-"`, `"42m"`, or `"1.2"` cores.
+pub fn format_cpu_milli(cpu_milli: i64) -> str {
+    if cpu_milli < 0i64 {
+        return "-"
+    }
+    if cpu_milli < 1_000i64 {
+        return "${cpu_milli}m"
+    }
+    let whole = cpu_milli / 1_000i64
+    let tenths = (cpu_milli % 1_000i64) / 100i64
+    "$whole.$tenths"
+}
+
+/// Formats memory bytes as `"-"`, `"512B"`, `"64Ki"`, `"256Mi"`, or `"1.5Gi"`.
+pub fn format_mem_bytes(mem_bytes: i64) -> str {
+    if mem_bytes < 0i64 {
+        return "-"
+    }
+    let gi = 1_073_741_824i64
+    let mi = 1_048_576i64
+    let ki = 1_024i64
+    if mem_bytes >= gi {
+        let whole = mem_bytes / gi
+        let tenths = ((mem_bytes % gi) * 10i64) / gi
+        return "$whole.${tenths}Gi"
+    }
+    if mem_bytes >= mi {
+        return "${mem_bytes / mi}Mi"
+    }
+    if mem_bytes >= ki {
+        return "${mem_bytes / ki}Ki"
+    }
+    "${mem_bytes}B"
+}
+
+/// Returns the semantic cell tone for a CPU millicore measurement.
+pub fn tone_for_cpu_milli(cpu_milli: i64, is_node: bool) -> CellTone {
+    if cpu_milli < 0i64 {
+        return CellTone.Quiet
+    }
+    if is_node {
+        if cpu_milli >= 6_000i64 {
+            CellTone.Danger
+        } else if cpu_milli >= 3_000i64 {
+            CellTone.Warn
+        } else {
+            CellTone.Normal
+        }
+    } else if cpu_milli >= 1_000i64 {
+        CellTone.Danger
+    } else if cpu_milli >= 500i64 {
+        CellTone.Warn
+    } else {
+        CellTone.Normal
+    }
+}
+
+/// Returns the semantic cell tone for a memory byte measurement.
+pub fn tone_for_mem_bytes(mem_bytes: i64, is_node: bool) -> CellTone {
+    if mem_bytes < 0i64 {
+        return CellTone.Quiet
+    }
+    if is_node {
+        if mem_bytes >= 12_884_901_888i64 {
+            CellTone.Danger
+        } else if mem_bytes >= 6_442_450_944i64 {
+            CellTone.Warn
+        } else {
+            CellTone.Normal
+        }
+    } else if mem_bytes >= 1_073_741_824i64 {
+        CellTone.Danger
+    } else if mem_bytes >= 536_870_912i64 {
+        CellTone.Warn
+    } else {
+        CellTone.Normal
+    }
+}
+
+/// Returns realistic CPU/memory metrics for all pods and nodes in `DemoCluster.default()`.
+pub fn demo_cluster_metrics() -> ClusterMetrics {
+    let pods: Map<str, MetricUsage> = Map.new()
+    let mi = 1_048_576i64
+    let gi = 1_073_741_824i64
+
+    pods.insert("default/api-gateway-7f9b8c-x2k9p", MetricUsage { cpu_milli: 145i64, mem_bytes: 192i64 * mi })
+    pods.insert("payments/checkout-worker-6d4c9f-m8q2l", MetricUsage { cpu_milli: 620i64, mem_bytes: 255i64 * mi })
+    pods.insert("payments/ledger-sync-5b7a1d-9p4rv", MetricUsage { cpu_milli: 0i64, mem_bytes: 0i64 })
+    pods.insert("payments/billing-batch-8c2e4f-7w1zt", MetricUsage { cpu_milli: 0i64, mem_bytes: 0i64 })
+    pods.insert("kube-system/coredns-5dd5756b68-k9r2v", MetricUsage { cpu_milli: 18i64, mem_bytes: 32i64 * mi })
+    pods.insert("flux-system/kustomize-controller-7c4d8b-2x5np", MetricUsage { cpu_milli: 85i64, mem_bytes: 128i64 * mi })
+
+    let nodes: Map<str, MetricUsage> = Map.new()
+    nodes.insert("control-plane-1", MetricUsage { cpu_milli: 850i64, mem_bytes: 3i64 * gi })
+    nodes.insert("worker-east-1", MetricUsage { cpu_milli: 3_400i64, mem_bytes: 7i64 * gi })
+    nodes.insert("worker-east-2", MetricUsage { cpu_milli: 6_250i64, mem_bytes: 13i64 * gi + 512i64 * mi })
+
+    ClusterMetrics {
+        pods,
+        nodes,
+        available: true,
+    }
+}

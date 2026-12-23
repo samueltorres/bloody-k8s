@@ -15,11 +15,11 @@ test "build_triage_report scans demo cluster, skips excluded plurals, tallies he
     let report = build_triage_report(cat, demo.objects, events, .None, demo.now_secs)
 
     // Excluded plurals (events, secrets, configmaps, namespaces) are not scanned
-    assert report.total_scanned == 28
+    assert report.total_scanned == 30
     assert report.failing_count == 7
     assert report.degraded_count == 2
     assert report.progressing_count == 0
-    assert report.healthy_count == 19
+    assert report.healthy_count == 21
     assert report.failing_count + report.degraded_count + report.progressing_count + report.healthy_count == report.total_scanned
 
     // Only non-healthy (or warning-event) items are surfaced

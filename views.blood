@@ -55,6 +55,20 @@ priv fn draw_charm_header(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) 
                 bold: true,
             })
         }
+        if s.fault_only {
+            v.badge(" FAULTS ", .{
+                foreground: pal.coral,
+                background: pal.pill_bg,
+                bold: true,
+            })
+        }
+        if !s.active_port_forwards.is_empty() {
+            v.badge(" PF:${s.active_port_forwards.len()} ", .{
+                foreground: pal.sky,
+                background: pal.pill_bg,
+                bold: true,
+            })
+        }
         if s.nav_history.can_go_back() || s.nav_history.can_go_forward() {
             let base_crumb = s.nav_history.breadcrumb_label(s.active_kind.api_resource.plural)
             let crumb = if s.nav_history.can_go_forward() { "$base_crumb › …" } else { base_crumb }
@@ -102,6 +116,7 @@ priv fn draw_charm_tabs(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
         ViewMode.Triage => 6u64,
         ViewMode.Rollout => 7u64,
         ViewMode.Diff => 8u64,
+        ViewMode.PortForwards => 9u64,
     }
     let labels: Vec<str> = [
         "Table",
@@ -113,6 +128,7 @@ priv fn draw_charm_tabs(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
         "Triage (!)",
         "Rollout (O)",
         "Diff (D)",
+        "PF (F)",
     ]
 
     v.row_keyed("subhdr", width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1), gap: 1, align: .Center) { v =>
@@ -221,6 +237,12 @@ priv fn draw_charm_hints(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
             ("j/k", "select"),
             ("r", "refresh"),
             ("B", "re-bookmark"),
+            (":", "cmd"),
+        ],
+        ViewMode.PortForwards => [
+            ("j/k", "move"),
+            ("d/Del", "stop"),
+            ("Esc", "back"),
             (":", "cmd"),
         ],
         ViewMode.Yaml | ViewMode.Describe => if s.is_detail_secret() {
@@ -361,6 +383,7 @@ pub fn draw_app(mut s: AppState, mut v: tui.View<Msg>) {
                 ViewMode.Triage => draw_triage_view(s, pal, mut v),
                 ViewMode.Rollout => draw_rollout_view(s, pal, mut v),
                 ViewMode.Diff => draw_diff_view(s, pal, mut v),
+                ViewMode.PortForwards => draw_port_forwards_view(s, pal, mut v),
             }
 
             // 4. Optional toast feedback strip
@@ -381,7 +404,8 @@ pub fn draw_app(mut s: AppState, mut v: tui.View<Msg>) {
             OverlayMode.ContextPicker => draw_context_picker(s, pal, mut v),
             OverlayMode.ThemePicker => draw_theme_picker(s, pal, mut v),
             OverlayMode.ConfirmDelete => draw_confirm_delete(s, mut v),
-            OverlayMode.Help => draw_help_overlay(pal, mut v),
+            OverlayMode.PortForwardPicker => draw_port_forward_picker(s, pal, mut v),
+            OverlayMode.Help => draw_help_overlay(s, pal, mut v),
             OverlayMode.None => {},
         }
     }
@@ -1519,10 +1543,124 @@ priv fn draw_confirm_delete(s: AppState, mut v: tui.View<Msg>) {
     )
 }
 
-priv fn draw_help_overlay(pal: CharmPalette, mut v: tui.View<Msg>) {
+priv fn draw_port_forwards_view(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
     let th = pal.theme
-    let mw = clamp_modal_width(v.width(), 70u16)
-    tui.kit.modal(mut v, "help_modal", "bloody-k8s Keybindings (Esc or ? to close)", .{
+    v.col_keyed(
+        "pf_panel",
+        width: .Fill,
+        height: .Fill,
+        background: th.base,
+        border: .Rounded,
+        border_color: pal.sky,
+        padding: .x(1),
+    ) { v =>
+        v.row_keyed(
+            "pf_hdr",
+            width: .Fill,
+            height: .fixed(1),
+            background: pal.pill_bg,
+            padding: .x(1),
+            gap: 1,
+            align: .Center,
+        ) { v =>
+            v.badge(" ⇄ Port-Forwards ", .{
+                foreground: pal.brand_fg,
+                background: pal.brand_bg,
+                bold: true,
+            })
+            v.text("${s.active_port_forwards.len()} active", foreground: pal.mint, bold: true)
+            v.spacer(.Fill, .fixed(1))
+            v.text("j/k move • d/Del stop • Esc back", foreground: th.quiet.foreground)
+        }
+        v.divider(foreground: th.border, border: .Single)
+
+        v.row_keyed("pf_cols", width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1), gap: 1) { v =>
+            v.text(" ", width: .fixed(1), foreground: th.faint.foreground)
+            v.text("ID", width: .fixed(5), foreground: pal.lavender, bold: true)
+            v.text("LOCAL", width: .fixed(18), foreground: pal.lavender, bold: true)
+            v.text("TARGET", width: .Fill, foreground: pal.lavender, bold: true)
+            v.text("NAMESPACE", width: .fixed(16), foreground: pal.lavender, bold: true)
+            v.text("STATUS", width: .fixed(18), foreground: pal.lavender, bold: true)
+        }
+
+        if s.active_port_forwards.is_empty() {
+            v.box_keyed("pf_empty", width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+                v.text("No active port-forwards — press 'f' on a Pod, Service, or Deployment to start one.", foreground: th.quiet.foreground)
+            }
+        } else {
+            let total = s.active_port_forwards.len()
+            let cur = if s.pf_cursor >= total { total - 1 } else { s.pf_cursor }
+            let max_vis = if s.viewport_rows > 1 { s.viewport_rows - 1 } else { 4u64 }
+            let start: u64 = if cur >= max_vis { cur + 1 - max_vis } else { 0u64 }
+            let end: u64 = if start + max_vis > total { total } else { start + max_vis }
+            for i in start..end {
+                let pf = s.active_port_forwards[i]
+                let is_cur = i == cur
+                let row_bg = if is_cur { th.selected } else { th.base }
+                let st_fg = if pf.status.starts_with("Active") {
+                    pal.mint
+                } else if pf.status.starts_with("Failed") {
+                    pal.coral
+                } else {
+                    pal.amber
+                }
+                v.indexed(i) { v =>
+                    v.row_keyed("pf_row", width: .Fill, height: .fixed(1), background: row_bg, padding: .x(1), gap: 1, align: .Center) { v =>
+                        v.text(if is_cur { "▸" } else { " " }, width: .fixed(1), foreground: pal.pink, bold: is_cur)
+                        v.text("#${pf.id}", width: .fixed(5), foreground: th.quiet.foreground)
+                        v.text("localhost:${pf.local_port}", width: .fixed(18), foreground: pal.sky, bold: is_cur)
+                        v.text_untrusted("${pf.target_ref}:${pf.remote_port}", width: .Fill, foreground: if is_cur { th.title.foreground } else { th.text.foreground }, bold: is_cur)
+                        v.text_untrusted(pf.r#namespace, width: .fixed(16), foreground: th.quiet.foreground)
+                        v.text_untrusted(pf.status, width: .fixed(18), foreground: st_fg, bold: true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_port_forward_picker(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let target_title = if s.pf_picker_target is .Some((plural, ns, name)) {
+        let tref = port_forward_target_ref(plural, name)
+        if ns.is_empty() { tref } else { "$ns/$tref" }
+    } else {
+        "resource"
+    }
+    let mw = clamp_modal_width(v.width(), 64u16)
+    tui.kit.modal(mut v, "pf_picker", "✦ Port-Forward $target_title (Enter start, Esc cancel)", .{
+        width: .fixed(mw),
+        height: .Hug,
+        border: .Rounded,
+        border_color: pal.sky,
+        backdrop: true,
+        trap_focus: true,
+    }) { v =>
+        if s.pf_picker_ports.is_empty() {
+            v.text("No forwardable ports found.", foreground: th.quiet.foreground)
+        } else {
+            let total = s.pf_picker_ports.len()
+            let cur = if s.picker_cursor >= total { total - 1 } else { s.picker_cursor }
+            for i in 0u64..total {
+                let fp = s.pf_picker_ports[i]
+                let is_cur = i == cur
+                let bg = if is_cur { th.selected } else { th.overlay }
+                v.indexed(i) { v =>
+                    v.row_keyed("pf_opt", width: .Fill, height: .fixed(1), background: bg, padding: .x(1), gap: 1, align: .Center) { v =>
+                        v.text(if is_cur { "▸" } else { " " }, width: .fixed(1), foreground: pal.pink, bold: is_cur)
+                        v.text_untrusted(fp.label, width: .Fill, foreground: if is_cur { th.title.foreground } else { th.text.foreground }, bold: is_cur)
+                        v.text("localhost:${fp.local_port} → ${fp.remote_port}/${fp.protocol}", foreground: pal.sky)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_help_overlay(s: AppState, pal: CharmPalette, mut v: tui.View<Msg>) {
+    let th = pal.theme
+    let mw = clamp_modal_width(v.width(), 74u16)
+    tui.kit.modal(mut v, "help_modal", "bloody-k8s Keybindings (/ filter • Esc or ? close)", .{
         width: .fixed(mw),
         height: .Hug,
         border: .Rounded,
@@ -1530,13 +1668,23 @@ priv fn draw_help_overlay(pal: CharmPalette, mut v: tui.View<Msg>) {
         backdrop: true,
         trap_focus: true,
     }) { v =>
+        if s.help_filtering || !s.help_filter.is_empty() {
+            v.row_keyed("help_flt", width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1), gap: 1) { v =>
+                v.text("/", foreground: pal.amber, bold: true)
+                let cur_txt = if s.help_filtering { "${s.help_filter}█" } else { s.help_filter.clone() }
+                v.text_untrusted(cur_txt, width: .Fill, foreground: th.title.foreground, bold: true)
+            }
+            v.divider(foreground: th.border, border: .Single)
+        }
         let rows: Vec<(str, str)> = [
             ("Navigation", "j/k  •  g/G top/end  •  H/M/L screen  •  Ctrl+D/U ½pg  •  Ctrl+F/B pg"),
             ("Command", ":  Fuzzy palette (Ctrl+J/K/N/P move • Ctrl+W word • Ctrl+U clear)"),
-            ("Filter", "/  Live filter (Ctrl+W word • Ctrl+U clear) • Esc / Ctrl+[ clears"),
+            ("Filter", "/  Structured filter (!neg, col=v, restarts>3, /re/) • Ctrl+Z faults"),
             ("Namespaces", "n  Namespace picker  •  0  All namespaces"),
             ("Contexts", "c  or :ctx  Switch Kubernetes context"),
-            ("Inspect", "y / Enter  Manifest  •  d  Describe  •  l  Pod/Workload logs  •  x  Secret decode"),
+            ("Inspect", "y / Enter  Manifest (or CRD drill-down on :crd) • d Describe • l Logs • x Decode"),
+            ("Shell/Edit", "E / :shell  Pod exec shell  •  e / :edit  Live kubectl edit ($$EDITOR)"),
+            ("Port-Fwd", "f  Start port-forward  •  F / :pf  Manage active port-forwards"),
             ("Copy", "C  Copy ns/name ref  •  K  Copy equivalent kubectl command"),
             ("Detail/Logs", "s follow • c ctr • p prev • J json • / find • f mode • i case • n/N match • e/w/a lvl"),
             ("Rollout", "o  Rollout restart (Deploy/Sts/Ds)  •  O  Deployment rollout history"),
@@ -1551,17 +1699,26 @@ priv fn draw_help_overlay(pal: CharmPalette, mut v: tui.View<Msg>) {
             ("Columns", "w  Toggle wide columns •  :col add NAME PATH [type]"),
             ("Sort", "s  Cycle sort column •  S  Flip sort direction"),
             ("Mutations", "Ctrl+X / Del  Delete •  +/-  Scale •  t  Suspend •  a/A  Reconcile (+src)"),
-            ("Guardrail", "--readonly / :readonly  Blocks all mutating actions"),
-            ("General", "r  Refresh  •  ?  Help  •  q / Ctrl+C  Quit"),
+            ("Guardrail", "--readonly / --write / readonly_contexts  Blocks mutating actions"),
+            ("General", "r  Refresh  •  ?  Help (/ to filter)  •  q / Ctrl+C  Quit"),
         ]
+        let needle = ascii_lower(s.help_filter.trim())
+        let shown = 0u64
         for i in 0u64..rows.len() {
             let (cat, desc) = rows[i]
+            if !needle.is_empty() && !ascii_lower(cat).contains(needle) && !ascii_lower(desc).contains(needle) {
+                continue
+            }
+            shown += 1u64
             v.indexed(i) { v =>
                 v.row_keyed("help_row", width: .Fill, height: .fixed(1), gap: 1) { v =>
                     v.text(cat, width: .fixed(13), foreground: pal.pink, bold: true)
                     v.text(desc, width: .Fill, foreground: th.text.foreground)
                 }
             }
+        }
+        if shown == 0u64 {
+            v.text_untrusted("No shortcuts match '/${s.help_filter}'. Press Esc to clear.", foreground: th.quiet.foreground)
         }
     }
 }

@@ -1,0 +1,92 @@
+namespace bloody_k8s
+
+priv fn assert_has_all_cli_tokens(script: str) {
+    let required: Vec<str> = [
+        "info",
+        "completion",
+        "demo",
+        "bench",
+        "check",
+        "readonly",
+        "write",
+        "kubeconfig",
+        "context",
+        "namespace",
+        "all-namespaces",
+        "resource",
+        "theme",
+        "appearance",
+        "light",
+        "dark",
+        "config",
+        "views",
+        "version",
+        "help",
+    ]
+    for i in 0u64..required.len() {
+        assert script.contains(required[i])
+    }
+}
+
+test "completion_script generates valid scripts for zsh, bash, fish and returns None for unknown" {
+    let zsh_opt = completion_script("zsh")
+    assert zsh_opt.is_some()
+    let zsh_txt = zsh_opt ?? ""
+    assert zsh_txt.starts_with("#compdef bloody-k8s")
+    assert zsh_txt.contains("-R")
+    assert zsh_txt.contains("-W")
+    assert zsh_txt.contains("-V")
+    assert_has_all_cli_tokens(zsh_txt)
+
+    let bash_opt = completion_script("bash")
+    assert bash_opt.is_some()
+    let bash_txt = bash_opt ?? ""
+    assert bash_txt.contains("complete -F _bloody_k8s_completions bloody-k8s")
+    assert bash_txt.contains("-R")
+    assert bash_txt.contains("-W")
+    assert bash_txt.contains("-V")
+    assert_has_all_cli_tokens(bash_txt)
+
+    let fish_opt = completion_script("fish")
+    assert fish_opt.is_some()
+    let fish_txt = fish_opt ?? ""
+    assert fish_txt.contains("complete -c bloody-k8s")
+    assert fish_txt.contains("-s R -l readonly")
+    assert fish_txt.contains("-s W -l write")
+    assert fish_txt.contains("-s V -l version")
+    assert_has_all_cli_tokens(fish_txt)
+
+    // Case-insensitive & trimmed
+    assert completion_script("ZSH") == zsh_opt
+    assert completion_script("  Bash ") == bash_opt
+    assert completion_script("FISH") == fish_opt
+
+    // Unknown shells return .None
+    assert completion_script("powershell").is_none()
+    assert completion_script("tcsh").is_none()
+    assert completion_script("").is_none()
+}
+
+test "format_info_report formats populated and empty fields cleanly" {
+    let report = format_info_report(
+        "0.2.0",
+        "0.1.3",
+        "/home/user/.config/bloody-k8s/config.json",
+        "/home/user/.cache/bloody-k8s",
+        "prod-us-east",
+        true,
+        ["prod-*", "*eks-prod*"],
+    )
+    assert report.contains("bloody-k8s 0.2.0")
+    assert report.contains("0.1.3")
+    assert report.contains("/home/user/.config/bloody-k8s/config.json")
+    assert report.contains("/home/user/.cache/bloody-k8s")
+    assert report.contains("prod-us-east")
+    assert report.contains("true")
+    assert report.contains("prod-*, *eks-prod*")
+
+    let empty_report = format_info_report("0.2.0", "0.1.3", "", "", "", false, [])
+    assert empty_report.contains("bloody-k8s 0.2.0")
+    assert empty_report.contains("false")
+    assert empty_report.contains("(none)")
+}

@@ -1,0 +1,129 @@
+namespace bloody_k8s
+
+test "glob_match supports wildcards, exact match, empty strings, and case-insensitivity" {
+    // Prefix wildcard
+    assert glob_match("prod-*", "prod-us-east")
+    assert glob_match("prod-*", "prod-")
+    assert !glob_match("prod-*", "staging-us-east")
+
+    // Substring wildcard
+    assert glob_match("*eks-prod*", "arn:aws:eks:us-east-1:123456:cluster/eks-prod-01")
+    assert glob_match("*eks-prod*", "eks-prod")
+    assert !glob_match("*eks-prod*", "eks-staging-01")
+
+    // Single-char wildcard
+    assert glob_match("staging-?", "staging-1")
+    assert glob_match("staging-?", "staging-a")
+    assert !glob_match("staging-?", "staging-12")
+    assert !glob_match("staging-?", "staging-")
+
+    // Exact match
+    assert glob_match("minikube", "minikube")
+    assert !glob_match("minikube", "minikube-2")
+
+    // Empty cases
+    assert glob_match("", "")
+    assert !glob_match("", "non-empty")
+    assert !glob_match("non-empty", "")
+    assert glob_match("*", "")
+    assert glob_match("***", "")
+    assert !glob_match("?", "")
+
+    // Case-insensitivity
+    assert glob_match("PROD-*", "prod-eu-west")
+    assert glob_match("prod-*", "PROD-EU-WEST")
+    assert glob_match("*EKS-Prod*", "my-eks-prod-cluster")
+    assert glob_match("Staging-?", "STAGING-X")
+
+    // Multiple wildcards with backtracking
+    assert glob_match("a*b*c", "axxxbyyyc")
+    assert glob_match("a*b*c", "abc")
+    assert !glob_match("a*b*c", "axxxbyyy")
+    assert glob_match("*a*a*", "baab")
+}
+
+test "context_is_readonly and context_matches_readonly_pattern enforce global and per-context policies" {
+    let patterns: Vec<str> = ["prod-*", "*eks-prod*", "staging-?"]
+
+    assert context_matches_readonly_pattern(patterns, "prod-us-east")
+    assert context_matches_readonly_pattern(patterns, "arn:aws:eks:eu:1:cluster/eks-prod-1")
+    assert context_matches_readonly_pattern(patterns, "staging-2")
+    assert !context_matches_readonly_pattern(patterns, "dev-local")
+    assert !context_matches_readonly_pattern(patterns, "")
+    assert !context_matches_readonly_pattern([], "prod-us-east")
+
+    // Global read_only=true overrides everything, even empty context
+    let cfg_global = AppConfig { read_only: true, readonly_contexts: [] }
+    assert context_is_readonly(cfg_global, "dev-local")
+    assert context_is_readonly(cfg_global, "")
+
+    // Per-context patterns only lock matching contexts
+    let cfg_pat = AppConfig {
+        read_only: false,
+        readonly_contexts: ["prod-*", "*eks-prod*"],
+    }
+    assert context_is_readonly(cfg_pat, "PROD-EU")
+    assert context_is_readonly(cfg_pat, "my-eks-prod-west")
+    assert !context_is_readonly(cfg_pat, "dev-cluster")
+    assert !context_is_readonly(cfg_pat, "")
+}
+
+test "AppConfig JSON roundtrip with readonly_contexts via MemFs and backwards-compat defaults" {
+    let cfg = AppConfig {
+        theme: "dracula",
+        appearance: "dark",
+        read_only: false,
+        readonly_contexts: ["prod-*", "*eks-prod*", "staging-?"],
+    }
+
+    // Direct JSON encode/decode roundtrip
+    let encoded = std.json.encode(cfg)
+    let decoded = try std.json.decode<AppConfig>(encoded)
+    assert decoded == .Ok(cfg.clone())
+
+    // Backwards-compatible decode when readonly_contexts is omitted
+    let legacy_json = "{\"theme\":\"nord\",\"read_only\":true}"
+    let legacy_res = try std.json.decode<AppConfig>(legacy_json)
+    assert legacy_res is .Ok(legacy) && legacy.read_only && legacy.readonly_contexts.is_empty()
+
+    // MemFs save_config_to_path / load_config_from_path roundtrip
+    provide { std.sys.MemFs } {
+        let path = "/home/user/.config/bloody-k8s/config.json"
+        assert save_config_to_path(path, cfg)
+        let loaded = load_config_from_path(path)
+        assert loaded.theme == "dracula"
+        assert loaded.appearance == "dark"
+        assert !loaded.read_only
+        assert loaded.readonly_contexts == ["prod-*", "*eks-prod*", "staging-?"]
+        assert context_is_readonly(loaded, "prod-us-west")
+        assert !context_is_readonly(loaded, "kind-dev")
+    }
+}
+
+test "catalog includes CustomResourceDefinition and new palette builtins" {
+    let cat = default_catalog()
+    let crd_opt = resolve_resource(cat, "crd")
+    assert crd_opt is .Some(crd)
+        && crd.api_resource.group == "apiextensions.k8s.io"
+        && crd.api_resource.version == "v1"
+        && crd.api_resource.kind == "CustomResourceDefinition"
+        && crd.api_resource.plural == "customresourcedefinitions"
+        && !crd.is_namespaced()
+        && crd.category == "cluster"
+
+    assert resolve_resource(cat, "crds").is_some()
+    assert resolve_resource(cat, "customresourcedefinitions").is_some()
+
+    let pf_hits = rank_palette(cat, "pf", 5)
+    assert !pf_hits.is_empty() && pf_hits[0].command == "pf"
+
+    let fault_hits = rank_palette(cat, "faults", 5)
+    assert !fault_hits.is_empty() && fault_hits[0].command == "faults"
+
+    let shell_hits = rank_palette(cat, "shell", 5)
+    assert !shell_hits.is_empty() && shell_hits[0].command == "shell"
+
+    let edit_hits = rank_palette(cat, "edit", 5)
+    assert !edit_hits.is_empty() && edit_hits[0].command == "edit"
+    assert edit_hits[0].subtitle == r"Edit live manifest in $EDITOR (e)"
+}

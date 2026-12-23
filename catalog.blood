@@ -203,6 +203,12 @@ pub fn default_catalog() -> Vec<ResourceKind> {
             category: "cluster",
         },
         ResourceKind {
+            api_resource: kube.ApiResource.new("apiextensions.k8s.io", "v1", "CustomResourceDefinition", "customresourcedefinitions", kube.Scope.Cluster),
+            singular: "customresourcedefinition",
+            short_names: ["crd", "crds"],
+            category: "cluster",
+        },
+        ResourceKind {
             api_resource: kube.ApiResource.new("kustomize.toolkit.fluxcd.io", "v1", "Kustomization", "kustomizations", kube.Scope.Namespaced),
             singular: "kustomization",
             short_names: ["ks"],
@@ -428,6 +434,10 @@ pub fn rank_palette(cat: Vec<ResourceKind>, query: str, max_results: u64 = 12) -
         ("all", "Show all namespaces"),
         ("readonly", "Toggle read-only guardrail mode"),
         ("ro", "Toggle read-only guardrail mode"),
+        ("pf", "Port-forwards view"),
+        ("faults", "Toggle fault-only filter (Ctrl+Z)"),
+        ("shell", "Open interactive shell in Pod (E)"),
+        ("edit", r"Edit live manifest in $EDITOR (e)"),
         ("q", "Quit bloody-k8s"),
         ("quit", "Quit bloody-k8s"),
     ]

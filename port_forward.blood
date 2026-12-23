@@ -1,0 +1,282 @@
+namespace bloody_k8s
+
+/// A container or service port that can be forwarded with `kubectl port-forward`.
+@derive(std.Eq, std.Show)
+pub struct ForwardablePort {
+    pub label: str,
+    pub remote_port: u16,
+    pub local_port: u16,
+    pub protocol: str,
+}
+
+/// An active or demo port-forward session tracked by the TUI.
+@derive(std.Eq, std.Show)
+pub struct ActivePortForward {
+    pub id: u64,
+    pub kind_plural: str,
+    pub target_ref: str,
+    pub r#namespace: str,
+    pub name: str,
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub status: str,
+    pub pid: i64 = 0i64,
+    pub demo: bool = false,
+}
+
+/// Suggests an unprivileged local port for forwarding `remote_port`.
+pub fn suggest_local_port(remote_port: u16) -> u16 {
+    if remote_port == 80u16 {
+        8080u16
+    } else if remote_port == 443u16 {
+        8443u16
+    } else if remote_port < 1024u16 {
+        remote_port + 8000u16
+    } else {
+        remote_port
+    }
+}
+
+priv fn format_port_label(name: str, remote_port: u16, local_port: u16, protocol: str) -> str {
+    let mapping = if local_port != remote_port {
+        "${remote_port} → ${local_port}/${protocol}"
+    } else {
+        "${remote_port}/${protocol}"
+    }
+    if name.is_empty() {
+        mapping
+    } else {
+        "${name} (${mapping})"
+    }
+}
+
+priv fn push_unique_port(
+    mut out: Vec<ForwardablePort>,
+    mut seen: Set<str>,
+    port_num: i64,
+    name: str,
+    protocol_raw: str,
+) {
+    if port_num <= 0i64 || port_num > 65535i64 {
+        return
+    }
+    let remote = port_num.to_u16()
+    let proto = if protocol_raw.is_empty() { "TCP" } else { protocol_raw.clone() }
+    let key = "${remote}/${proto}"
+    if !seen.insert(key) {
+        return
+    }
+    let local = suggest_local_port(remote)
+    let label = format_port_label(name, remote, local, proto)
+    out.push(ForwardablePort {
+        label,
+        remote_port: remote,
+        local_port: local,
+        protocol: proto,
+    })
+}
+
+priv fn extract_container_ports(
+    containers: std.json.Value,
+    mut out: Vec<ForwardablePort>,
+    mut seen: Set<str>,
+) {
+    for i in 0u64..containers.len() {
+        if containers.at_view(i) is .Some(ctr) {
+            if ctr.get_view("ports") is .Some(ports) {
+                for j in 0u64..ports.len() {
+                    if ports.at_view(j) is .Some(p) {
+                        let po = p.to_owned()
+                        if json_i64(po, "containerPort") is .Some(num) {
+                            let name = json_str(po, "name") ?? ""
+                            let proto = json_str(po, "protocol") ?? "TCP"
+                            push_unique_port(mut out, mut seen, num, name, proto)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extracts deduplicated forwardable ports from a Service, Pod, or workload resource.
+pub fn extract_forwardable_ports(obj: kube.DynamicObject, kind: ResourceKind) -> Vec<ForwardablePort> {
+    let out: Vec<ForwardablePort> = []
+    let .Some(spec) = parse_obj_field(obj, "spec") else {
+        return out
+    }
+    let seen: Set<str> = Set.new()
+    let kind_name = kind.api_resource.kind
+
+    if kind_name == "Service" {
+        if spec.get_view("ports") is .Some(ports) {
+            for i in 0u64..ports.len() {
+                if ports.at_view(i) is .Some(p) {
+                    let po = p.to_owned()
+                    if json_i64(po, "port") is .Some(num) {
+                        let name = json_str(po, "name") ?? ""
+                        let proto = json_str(po, "protocol") ?? "TCP"
+                        push_unique_port(mut out, mut seen, num, name, proto)
+                    }
+                }
+            }
+        }
+    } else if kind_name == "Pod" {
+        if spec.get_view("containers") is .Some(cs) {
+            extract_container_ports(cs.to_owned(), mut out, mut seen)
+        }
+    } else if kind_name == "Deployment"
+        || kind_name == "StatefulSet"
+        || kind_name == "DaemonSet"
+        || kind_name == "ReplicaSet"
+    {
+        if spec.get_view("template") is .Some(tmpl) {
+            if tmpl.get_view("spec") is .Some(pod_spec) {
+                if pod_spec.get_view("containers") is .Some(cs) {
+                    extract_container_ports(cs.to_owned(), mut out, mut seen)
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Returns whether `kubectl port-forward` supports the given Kubernetes resource kind.
+pub fn is_port_forwardable_kind(kind_name: str) -> bool {
+    let lower = ascii_lower(kind_name)
+    lower == "pod"
+        || lower == "service"
+        || lower == "deployment"
+        || lower == "statefulset"
+        || lower == "daemonset"
+        || lower == "replicaset"
+}
+
+/// Formats a compact `kubectl port-forward` target reference (e.g. `svc/api`, `deploy/web`).
+pub fn port_forward_target_ref(kind_plural: str, name: str) -> str {
+    let lower = ascii_lower(kind_plural)
+    if lower == "pods" {
+        "pod/$name"
+    } else if lower == "services" {
+        "svc/$name"
+    } else if lower == "deployments" {
+        "deploy/$name"
+    } else if lower == "statefulsets" {
+        "sts/$name"
+    } else if lower == "daemonsets" {
+        "ds/$name"
+    } else if lower == "replicasets" {
+        "rs/$name"
+    } else {
+        "$kind_plural/$name"
+    }
+}
+
+priv fn should_pass_context(context_name: str) -> bool {
+    let trimmed = context_name.trim()
+    !trimmed.is_empty() && trimmed != "demo" && !trimmed.ends_with("(demo)")
+}
+
+/// Builds the `kubectl port-forward` argument vector.
+pub fn build_port_forward_args(
+    context_name: str,
+    r#namespace: str,
+    kind_plural: str,
+    name: str,
+    local_port: u16,
+    remote_port: u16,
+) -> Vec<str> {
+    let args: Vec<str> = ["kubectl"]
+    if should_pass_context(context_name) {
+        args.push("--context")
+        args.push(context_name.clone())
+    }
+    if !r#namespace.is_empty() {
+        args.push("-n")
+        args.push(r#namespace.clone())
+    }
+    args.push("port-forward")
+    args.push(port_forward_target_ref(kind_plural, name))
+    args.push("${local_port}:${remote_port}")
+    args
+}
+
+/// Resolves the default container for a Pod using the `kubectl.kubernetes.io/default-container`
+/// annotation, falling back to `spec.containers[0].name`.
+pub fn default_pod_container(obj: kube.DynamicObject) -> Option<str> {
+    if obj.metadata.annotations.get_view("kubectl.kubernetes.io/default-container") is .Some(v) {
+        if !v.is_empty() {
+            return .Some(v.to_owned())
+        }
+    }
+    let .Some(spec) = parse_obj_field(obj, "spec") else {
+        return .None
+    }
+    if spec.get_view("containers") is .Some(cs) {
+        if cs.at_view(0u64) is .Some(c0) {
+            if json_str(c0.to_owned(), "name") is .Some(name) {
+                if !name.is_empty() {
+                    return .Some(name)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Builds the `kubectl exec -it` shell argument vector for a Pod.
+pub fn build_exec_shell_args(
+    context_name: str,
+    r#namespace: str,
+    pod_name: str,
+    container: Option<str>,
+) -> Vec<str> {
+    let args: Vec<str> = ["kubectl"]
+    if should_pass_context(context_name) {
+        args.push("--context")
+        args.push(context_name.clone())
+    }
+    if !r#namespace.is_empty() {
+        args.push("-n")
+        args.push(r#namespace.clone())
+    }
+    args.push("exec")
+    args.push("-it")
+    args.push(pod_name.clone())
+    if container is .Some(ctr) {
+        if !ctr.is_empty() {
+            args.push("-c")
+            args.push(ctr.clone())
+        }
+    }
+    args.push("--")
+    args.push("sh")
+    args.push("-c")
+    args.push("if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi")
+    args
+}
+
+/// Builds the `kubectl edit` argument vector for a resource manifest.
+pub fn build_edit_manifest_args(
+    context_name: str,
+    r#namespace: Option<str>,
+    plural: str,
+    name: str,
+) -> Vec<str> {
+    let args: Vec<str> = ["kubectl"]
+    if should_pass_context(context_name) {
+        args.push("--context")
+        args.push(context_name.clone())
+    }
+    if r#namespace is .Some(ns) {
+        if !ns.is_empty() {
+            args.push("-n")
+            args.push(ns.clone())
+        }
+    }
+    args.push("edit")
+    args.push(plural.clone())
+    args.push(name.clone())
+    args
+}

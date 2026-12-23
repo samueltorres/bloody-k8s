@@ -6,7 +6,7 @@
   <p>
     <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/language-Blood-d946ef?style=flat-square" alt="Blood" /></a>
     <a href="https://kubernetes.io"><img src="https://img.shields.io/badge/kubernetes-v1.24%2B-326ce5?style=flat-square&logo=kubernetes&logoColor=white" alt="Kubernetes" /></a>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v0.1.1-10b981?style=flat-square" alt="Release v0.1.1" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v0.2.0-10b981?style=flat-square" alt="Release v0.2.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square" alt="License: MIT" /></a>
   </p>
 
@@ -113,17 +113,22 @@ bloody-k8s --bench
 | --- | --- | --- |
 | `--demo` | | Run with built-in realistic demo cluster (no Kubernetes cluster required) |
 | `--bench` | | Run repeatable live-cluster + UI hot-path latency benchmark |
-| `--readonly`, `--read-only` | `-R` | Enforce read-only mode (blocks delete, scale, rollout restart, GitOps mutations) |
+| `--check` | | Connect, run discovery & metrics probe, print summary, and exit (headless) |
+| `--readonly`, `--read-only` | `-R` | Enforce read-only mode (blocks delete, scale, shell, edit, rollout, GitOps mutations) |
+| `--write` | `-W` | Override config `read_only` / `readonly_contexts` for this session |
 | `--kubeconfig <PATH>` | `-k` | Path to kubeconfig file |
 | `--context <NAME>` | `-c` | Kubeconfig context to use |
 | `--namespace <NS>` | `-n` | Initial namespace (default: all namespaces) |
 | `--all-namespaces` | `-A` | Start in all-namespaces view |
-| `--resource <KIND>` | `-r` | Initial resource (e.g. `pods`, `deploy`, `svc`, `no`, `ev`, `ks`) |
+| `--resource <KIND>` | `-r` | Initial resource (e.g. `pods`, `deploy`, `svc`, `no`, `ev`, `ks`, `crd`) |
 | `--theme <NAME>` | `-t` | Theme family (see [Themes](#themes--custom-views)) |
 | `--appearance <MODE>` | | Appearance mode: `auto` (default), `dark`, or `light` (also `--light` / `--dark`) |
 | `--config <PATH>` | | Path to config JSON (default: `~/.config/bloody-k8s/config.json`) |
 | `--views <PATH>` | | Path to custom views/columns JSON (merged with config) |
+| `--version` | `-V` | Print version and exit |
 | `--help` | `-h` | Show CLI help text |
+
+Subcommands: `bloody-k8s info` (runtime/config diagnostics), `bloody-k8s completion <zsh|bash|fish>` (shell completions).
 
 ---
 
@@ -139,7 +144,8 @@ bloody-k8s --bench
 | `Ctrl+D` / `Ctrl+U` | Scroll half-page down / up |
 | `Ctrl+F` / `Ctrl+B` | Scroll full page down / up |
 | `:` | Open fuzzy command palette (`Ctrl+J/K/N/P` move, `Ctrl+W` word, `Ctrl+U` clear) |
-| `/` | Live filter (`Esc` or `Ctrl+[` clears) |
+| `/` | Structured live filter (`!neg`, `/regex/`, `restarts>3`, `age>1d`, `cpu>100m`, `ns=prod`) |
+| `Ctrl+Z` | Toggle fault-only filter (hide healthy rows, show `[FAULTS]` pill) |
 | `n` / `0` | Namespace picker / All namespaces |
 | `c` | Switch Kubernetes context |
 | `Ctrl+O` / `Backspace` | Jump back in navigation history |
@@ -147,16 +153,18 @@ bloody-k8s --bench
 | `1`–`9` | Jump to saved view pin |
 | `T` | Theme & Auto/Light/Dark picker (`Tab` cycles appearance mode) |
 | `r` | Refresh current view |
-| `?` | Toggle keybindings help overlay |
+| `?` | Toggle filterable keybindings help overlay (`/` filters inside Help) |
 | `q` / `Ctrl+C` | Quit |
 
 ### Resource Actions & Inspection
 
 | Key | Action |
 | --- | --- |
-| `y` / `Enter` | View YAML manifest |
+| `y` / `Enter` | View YAML manifest (`Enter` on a CRD drills down into its custom resources) |
 | `d` | Describe resource |
 | `l` | Pod or multi-pod Workload logs |
+| `f` / `F` | Port-forward picker (Pod/Svc/Workload) / Active port-forwards (`:pf`) |
+| `E` / `e` | Interactive Pod shell (`:shell`) / Edit live manifest in `$EDITOR` (`:edit`) |
 | `x` | Toggle in-memory base64 decode (on `Secret` YAML/Describe) |
 | `X` | Deterministic Incident Diagnostics (root-cause analysis) |
 | `!` | Cluster-wide Incident Triage (`Enter` diagnoses, `t` jumps to table) |

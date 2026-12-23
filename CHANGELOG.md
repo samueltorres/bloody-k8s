@@ -5,6 +5,25 @@ All notable changes to `bloody-k8s` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-23
+
+### Added
+- **Fault-Only Toggle (`Ctrl+Z` / `:faults`) & Structured Filter Grammar (`/`)**:
+  - One-key toggle hiding healthy rows (`[FAULTS]` header pill) to focus instantly on crashing, degraded, or pending resources.
+  - Structured `/` filter expressions supporting AND terms, `!negation` (`!Running`, `!kube-system`), `/pattern/` alternation/anchors, and typed column predicates (`restarts>3`, `age>1d`, `cpu>100m`, `mem>256Mi`, `ns=prod`, `status!=Running`).
+- **Live CPU & Memory Metrics (`metrics.k8s.io/v1beta1`)**:
+  - Background `PodMetrics` and `NodeMetrics` polling displaying sortable `CPU` and `MEM` columns with color-coded thresholds (and realistic metrics in `--demo` mode; gracefully hidden/dashed when `metrics-server` is absent).
+- **Background Port-Forwards (`f` / `F` / `:pf`)**:
+  - Press `f` on Pods, Services, Deployments, StatefulSets, DaemonSets, or ReplicaSets to pick from declared container/service ports and launch non-blocking background `kubectl port-forward` sessions (`[PF:N]` header pill), managed in `:pf` (`F`) with clean teardown on exit.
+- **Interactive Pod Shell (`E` / `:shell`) & Live Manifest Edit (`e` / `:edit`)**:
+  - Cleanly suspends raw/alt-screen mode to run `kubectl exec -it` (respecting `kubectl.kubernetes.io/default-container`) or `kubectl edit` in `$EDITOR`, restoring the TUI seamlessly on exit (blocked in read-only mode).
+- **CRD Drill-Down (`Enter` on `CustomResourceDefinition`)**:
+  - Pressing `Enter` on any CRD dynamically registers its preferred storage/served version and drills straight into listing its custom resources (`Backspace` jumps back).
+- **Per-Context Read-Only Policies (`readonly_contexts`) & `--write` Override**:
+  - Glob patterns in `config.json` (e.g. `"readonly_contexts": ["prod-*", "*eks-prod*"]`) automatically enforce read-only mode on matching contexts (including across live context switches), with `--write` / `-W` for explicit single-session override.
+- **Headless CLI Commands & Filterable Help**:
+  - Added `--check` (connectivity, discovery & metrics probe), `info` (runtime/config/cache diagnostics), `completion <zsh|bash|fish>`, `--version` / `-V`, and live `/` filtering inside the `?` Help modal.
+
 ## [0.1.1] - 2026-12-23
 
 ### Fixed

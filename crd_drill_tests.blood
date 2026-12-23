@@ -1,0 +1,95 @@
+namespace bloody_k8s
+
+priv fn crd_test_obj(name: str, spec_json: str) -> kube.DynamicObject {
+    let data: Map<str, str> = Map.new()
+    if !spec_json.is_empty() {
+        data.insert("spec", spec_json.clone())
+    }
+    kube.DynamicObject {
+        types: .Some(kube.TypeMeta {
+            api_version: "apiextensions.k8s.io/v1",
+            kind: "CustomResourceDefinition",
+        }),
+        metadata: kube.ObjectMeta {
+            name: .Some(name.clone()),
+            r#namespace: .None,
+            uid: .Some("uid-crd-test"),
+            creation_timestamp: .None,
+            labels: Map.new(),
+            annotations: Map.new(),
+        },
+        data,
+    }
+}
+
+test "crd_object_to_resource_kind prefers storage version, parses names and shortNames" {
+    let crd = crd_test_obj(
+        "kustomizations.kustomize.toolkit.fluxcd.io",
+        "{\"group\":\"kustomize.toolkit.fluxcd.io\",\"scope\":\"Namespaced\",\"names\":{\"plural\":\"kustomizations\",\"singular\":\"kustomization\",\"kind\":\"Kustomization\",\"shortNames\":[\"ks\"]},\"versions\":[{\"name\":\"v1beta2\",\"served\":true,\"storage\":false},{\"name\":\"v1\",\"served\":true,\"storage\":true}]}",
+    )
+    let rk_opt = crd_object_to_resource_kind(crd)
+    assert rk_opt is .Some(_)
+    if rk_opt is .Some(rk) {
+        assert rk.api_resource.group == "kustomize.toolkit.fluxcd.io"
+        assert rk.api_resource.version == "v1"
+        assert rk.api_resource.kind == "Kustomization"
+        assert rk.api_resource.plural == "kustomizations"
+        assert rk.api_resource.scope is kube.Scope.Namespaced
+        assert rk.singular == "kustomization"
+        assert rk.short_names == ["ks"]
+        assert rk.category == "crd"
+        assert rk.is_crd
+    }
+}
+
+test "crd_object_to_resource_kind handles Cluster scope and version fallbacks" {
+    // Cluster-scoped CRD where storage version is not served; falls back to first served version
+    let crd_cluster = crd_test_obj(
+        "clusterissuers.cert-manager.io",
+        "{\"group\":\"cert-manager.io\",\"scope\":\"Cluster\",\"names\":{\"plural\":\"clusterissuers\",\"kind\":\"ClusterIssuer\",\"shortNames\":[\"ci\",\"ciss\"]},\"versions\":[{\"name\":\"v1alpha2\",\"served\":false,\"storage\":true},{\"name\":\"v1\",\"served\":true,\"storage\":false}]}",
+    )
+    let rk_opt = crd_object_to_resource_kind(crd_cluster)
+    assert rk_opt is .Some(_)
+    if rk_opt is .Some(rk) {
+        assert rk.api_resource.version == "v1"
+        assert rk.api_resource.scope is kube.Scope.Cluster
+        assert rk.singular == "clusterissuer"
+        assert rk.short_names == ["ci", "ciss"]
+        assert rk.is_crd
+    }
+
+    // All versions unserved -> falls back to first version name
+    let crd_unserved = crd_test_obj(
+        "widgets.example.io",
+        "{\"group\":\"example.io\",\"scope\":\"Namespaced\",\"names\":{\"plural\":\"widgets\",\"kind\":\"Widget\"},\"versions\":[{\"name\":\"v1alpha1\",\"served\":false,\"storage\":false}]}",
+    )
+    let rk2_opt = crd_object_to_resource_kind(crd_unserved)
+    assert rk2_opt is .Some(_)
+    if rk2_opt is .Some(rk2) {
+        assert rk2.api_resource.version == "v1alpha1"
+        assert rk2.short_names.is_empty()
+    }
+}
+
+test "crd_object_to_resource_kind rejects invalid CRDs missing plural, kind, or versions" {
+    let missing_spec = crd_test_obj("bad.example.io", "")
+    assert crd_object_to_resource_kind(missing_spec) is .None
+
+    let missing_plural = crd_test_obj(
+        "noplural.example.io",
+        "{\"group\":\"example.io\",\"scope\":\"Namespaced\",\"names\":{\"kind\":\"Widget\"},\"versions\":[{\"name\":\"v1\",\"served\":true,\"storage\":true}]}",
+    )
+    assert crd_object_to_resource_kind(missing_plural) is .None
+
+    let missing_kind = crd_test_obj(
+        "nokind.example.io",
+        "{\"group\":\"example.io\",\"scope\":\"Namespaced\",\"names\":{\"plural\":\"widgets\"},\"versions\":[{\"name\":\"v1\",\"served\":true,\"storage\":true}]}",
+    )
+    assert crd_object_to_resource_kind(missing_kind) is .None
+
+    let missing_versions = crd_test_obj(
+        "novers.example.io",
+        "{\"group\":\"example.io\",\"scope\":\"Namespaced\",\"names\":{\"plural\":\"widgets\",\"kind\":\"Widget\"},\"versions\":[]}",
+    )
+    assert crd_object_to_resource_kind(missing_versions) is .None
+}

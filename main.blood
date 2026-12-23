@@ -1,11 +1,18 @@
 namespace bloody_k8s
 
+pub const APP_VERSION: str = "0.2.0"
+
 /// Parsed CLI options for `bloody-k8s`.
 @derive(std.Eq, std.Show)
 pub struct CliOptions {
     pub demo: bool = false,
     pub bench: bool = false,
     pub read_only: bool = false,
+    pub write_mode: bool = false,
+    pub check_only: bool = false,
+    pub show_version: bool = false,
+    pub show_info: bool = false,
+    pub completion_shell: Option<str> = .None,
     pub all_namespaces: bool = false,
     pub show_help: bool = false,
     pub kubeconfig: Option<str> = .None,
@@ -25,12 +32,27 @@ pub fn parse_cli_args(args: Vec<str>) -> CliOptions {
     let i = 0u64
     while i < args.len() {
         let a = args[i]
-        if a == "--demo" {
+        if i == 0u64 && a == "info" {
+            opts.show_info = true
+        } else if i == 0u64 && a == "completion" {
+            if i + 1 >= args.len() {
+                opts.error = .Some("Missing shell for completion (expected: zsh, bash, or fish)")
+                return opts
+            }
+            i += 1
+            opts.completion_shell = .Some(args[i].clone())
+        } else if a == "--demo" {
             opts.demo = true
         } else if a == "--bench" {
             opts.bench = true
+        } else if a == "--check" {
+            opts.check_only = true
+        } else if a == "--version" || a == "-V" {
+            opts.show_version = true
         } else if a == "--readonly" || a == "--read-only" || a == "-R" {
             opts.read_only = true
+        } else if a == "--write" || a == "-W" {
+            opts.write_mode = true
         } else if a == "--help" || a == "-h" {
             opts.show_help = true
         } else if a == "--kubeconfig" || a == "-k" {
@@ -107,11 +129,11 @@ pub fn parse_cli_args(args: Vec<str>) -> CliOptions {
 }
 
 pub fn usage_text() -> str {
-    "${banner()}\nsofka-inspired Kubernetes TUI in Blood\n\nUsage:\n  bloody-k8s [OPTIONS]\n\nOptions:\n  --demo                  Run with built-in realistic demo cluster (no k8s cluster required)\n  --readonly, -R          Enforce read-only mode (blocks delete, scale, GitOps mutations)\n  --kubeconfig, -k PATH   Path to kubeconfig file\n  --context, -c NAME      Kubeconfig context to use\n  --namespace, -n NS      Initial namespace (default: all namespaces)\n  -A, --all-namespaces    Start in all-namespaces view\n  --resource, -r KIND     Initial resource (e.g. pods, deploy, svc, no, ev, ks)\n  --theme, -t NAME        Theme family (charm, catppuccin, tokyo-night, rose-pine, kanagawa, dracula, nord, gruvbox, everforest, one-dark, monokai-pro, ayu, solarized, vesper)\n  --appearance MODE       Appearance mode: auto (follow system, default), dark, light (or --light / --dark)\n  --config PATH           Path to config JSON (default: ~/.config/bloody-k8s/config.json)\n  --views PATH            Path to custom views/columns JSON (merged with config)\n  -h, --help              Show this help text\n"
+    "${banner()}\nsofka-inspired Kubernetes TUI in Blood\n\nUsage:\n  bloody-k8s [OPTIONS]\n  bloody-k8s info [OPTIONS]\n  bloody-k8s completion <zsh|bash|fish>\n\nOptions:\n  --demo                  Run with built-in realistic demo cluster (no k8s cluster required)\n  --check                 Validate kubeconfig, apiserver version, discovery, and metrics-server\n  --readonly, -R          Enforce read-only mode (blocks delete, scale, shell, edit, GitOps mutations)\n  --write, -W             Override config read_only / readonly_contexts policy for this session\n  --kubeconfig, -k PATH   Path to kubeconfig file\n  --context, -c NAME      Kubeconfig context to use\n  --namespace, -n NS      Initial namespace (default: all namespaces)\n  -A, --all-namespaces    Start in all-namespaces view\n  --resource, -r KIND     Initial resource (e.g. pods, deploy, svc, no, ev, ks, crd)\n  --theme, -t NAME        Theme family (charm, catppuccin, tokyo-night, rose-pine, kanagawa, dracula, nord, gruvbox, everforest, one-dark, monokai-pro, ayu, solarized, vesper)\n  --appearance MODE       Appearance mode: auto (follow system, default), dark, light (or --light / --dark)\n  --config PATH           Path to config JSON (default: ~/.config/bloody-k8s/config.json)\n  --views PATH            Path to custom views/columns JSON (merged with config)\n  -V, --version           Print version information\n  -h, --help              Show this help text\n"
 }
 
 pub fn banner() -> str {
-    "bloody-k8s (kube-blood ${kube.VERSION})\n"
+    "bloody-k8s $APP_VERSION (kube-blood ${kube.VERSION})\n"
 }
 
 priv fn flush_pending_cmds(mut state: AppState, cmd_sink: std.sync.Sink<BackendCmd>) {
@@ -133,9 +155,124 @@ priv fn flush_pending_clipboard(mut state: AppState) needs { std.sys.Process, st
     }
 }
 
+priv fn shell_quote_single(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte(0x27u8) // '\''
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0x27u8 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(0x27u8)
+    out.to_str() ?? "''"
+}
+
+priv fn flush_pending_port_forwards(
+    mut state: AppState,
+    mut pf_pids: Map<u64, i64>,
+) needs { std.sys.Process } {
+    if !state.pending_pf_starts.is_empty() {
+        let starts = std.mem.take(mut state.pending_pf_starts)
+        for i in 0u64..starts.len() {
+            let pf = starts[i]
+            let args = build_port_forward_args(
+                state.context_name,
+                pf.r#namespace,
+                pf.kind_plural,
+                pf.name,
+                pf.local_port,
+                pf.remote_port,
+            )
+            let quoted: Vec<str> = Vec.with_capacity(args.len())
+            for ai in 0u64..args.len() {
+                quoted.push(shell_quote_single(args[ai]))
+            }
+            let cmd_line = "${std.text.join(quoted, " ")} >/dev/null 2>&1 & echo $!"
+            let sh_cmd = std.sys.Command {
+                program: "/bin/sh",
+                args: ["-c", cmd_line],
+                cwd: "",
+                stdout: std.sys.Stream.Capture,
+                stderr: std.sys.Stream.Null,
+                timeout_ns: 2_000_000_000u64,
+            }
+            let spawned_pid = 0i64
+            let out_opt: Option<std.sys.BytesOutput> = try std.sys.run_bytes(sh_cmd, 128u64)
+            if out_opt is .Some(out) {
+                if out.spawn.is_none() {
+                    let txt = (std.text.from_utf8_slice(out.stdout.view_of()) ?? "").trim()
+                    let parsed: Option<i64> = try std.num.parse_i64(txt)
+                    if parsed is .Some(p) {
+                        if p > 0i64 {
+                            spawned_pid = p
+                        }
+                    }
+                }
+            }
+            if spawned_pid > 0i64 {
+                pf_pids.insert(pf.id, spawned_pid)
+            }
+            for fi in 0u64..state.active_port_forwards.len() {
+                if state.active_port_forwards[fi].id == pf.id {
+                    let cur = state.active_port_forwards[fi].clone()
+                    cur.pid = spawned_pid
+                    cur.status = if spawned_pid > 0i64 { "Active" } else { "Failed" }
+                    state.active_port_forwards[fi] = cur
+                    break
+                }
+            }
+        }
+    }
+    if !state.pending_pf_stops.is_empty() {
+        let stops = std.mem.take(mut state.pending_pf_stops)
+        for i in 0u64..stops.len() {
+            let pf_id = stops[i]
+            if pf_pids.remove(pf_id) is .Some(pid) {
+                if pid > 0i64 {
+                    if (try std.sys.Process.kill(pid.to_u64(), 15i32)) is .Err(_) {}
+                }
+            }
+        }
+    }
+}
+
+priv fn stop_all_port_forwards(mut pf_pids: Map<u64, i64>) needs { std.sys.Process } {
+    let keys = pf_pids.keys_view()
+    for i in 0u64..keys.len() {
+        if pf_pids.get_cloned(keys[i]) is .Some(pid) {
+            if pid > 0i64 {
+                if (try std.sys.Process.kill(pid.to_u64(), 15i32)) is .Err(_) {}
+            }
+        }
+    }
+}
+
+priv fn run_interactive_shell_cmd(args: Vec<str>) needs { std.sys.Process } {
+    if args.is_empty() {
+        return
+    }
+    let program = args[0].clone()
+    let rest: Vec<str> = []
+    for i in 1u64..args.len() {
+        rest.push(args[i].clone())
+    }
+    let cmd = std.sys.Command {
+        program,
+        args: rest,
+        cwd: "",
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0u64,
+    }
+    if (try std.sys.Process.run_status(cmd)) is .Err(_) {}
+}
+
 priv fn build_persisted_config(st: AppState, base_cfg: AppConfig, opts: CliOptions) -> AppConfig {
     let out = st.to_config()
-    if opts.read_only {
+    if opts.read_only || opts.write_mode {
         out.read_only = base_cfg.read_only
     }
     if opts.r#namespace.is_some() || opts.all_namespaces {
@@ -147,10 +284,19 @@ priv fn build_persisted_config(st: AppState, base_cfg: AppConfig, opts: CliOptio
     out
 }
 
-priv fn load_live_client(opts: CliOptions, read_only_override: bool = false) -> Result<(kube.Client, str, Option<Vec<u8>>, Option<kube.Kubeconfig>), str>
+priv fn effective_read_only(opts: CliOptions, cfg: AppConfig, ctx_name: str) -> bool {
+    if opts.read_only {
+        true
+    } else if opts.write_mode {
+        false
+    } else {
+        context_is_readonly(cfg, ctx_name)
+    }
+}
+
+priv fn load_live_client(opts: CliOptions, app_cfg: AppConfig = AppConfig {}) -> Result<(kube.Client, str, bool, Option<kube.Kubeconfig>), str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process }
 {
-    let eff_ro = opts.read_only || read_only_override
     let kc_res = if opts.kubeconfig is .Some(p) {
         try kube.Kubeconfig.from_file(p)
     } else {
@@ -159,12 +305,13 @@ priv fn load_live_client(opts: CliOptions, read_only_override: bool = false) -> 
     match kc_res {
         .Ok(kc) => {
             let ctx_name = (opts.context ?? (kc.current_context ?? "default")).clone()
+            let eff_ro = effective_read_only(opts, app_cfg, ctx_name)
             let kopts = kube.KubeconfigOptions { context: opts.context.clone() }
             let cfg_res = try kc.to_config_with_exec(kopts)
             match cfg_res {
                 .Ok(cfg) => {
                     let final_cfg = cfg.with_read_only(eff_ro)
-                    .Ok((kube.Client.new(final_cfg), ctx_name, .None, .Some(kc)))
+                    .Ok((kube.Client.new(final_cfg), ctx_name, eff_ro, .Some(kc)))
                 },
                 .Err(err) => .Err(format_kube_error(err)),
             }
@@ -174,8 +321,9 @@ priv fn load_live_client(opts: CliOptions, read_only_override: bool = false) -> 
             let inf_res = try kube.Config.infer()
             match inf_res {
                 .Ok(cfg) => {
+                    let eff_ro = effective_read_only(opts, app_cfg, "in-cluster")
                     let final_cfg = cfg.with_read_only(eff_ro)
-                    .Ok((kube.Client.new(final_cfg), "in-cluster", .None, .None))
+                    .Ok((kube.Client.new(final_cfg), "in-cluster", eff_ro, .None))
                 },
                 .Err(_) => .Err(format_kube_error(err)),
             }
@@ -207,7 +355,7 @@ priv fn run_tui_demo(opts: CliOptions, cfg: AppConfig, cfg_path: Option<str>, sy
     let init_mode = if sys_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
     let rt = tui.Runtime.new<Msg>(120u16, 36u16, init_mode, caps, run_cfg)
     let base_cfg = cfg.clone()
-    let eff_ro = opts.read_only || cfg.read_only
+    let eff_ro = effective_read_only(opts, cfg, "prod-us-east-1 (demo)")
     let eff_ns: Option<str> = if opts.all_namespaces {
         .None
     } else if opts.r#namespace.is_some() {
@@ -225,6 +373,7 @@ priv fn run_tui_demo(opts: CliOptions, cfg: AppConfig, cfg_path: Option<str>, sy
         now_secs,
     )
     state.read_only_locked = opts.read_only
+    state.write_override = opts.write_mode
     state.system_is_light = sys_light
     state.apply_config(cfg)
     if opts.theme is .Some(t) {
@@ -282,6 +431,7 @@ priv fn run_tui_live(
     sys_light: bool,
     client: kube.Client,
     ctx_name: str,
+    eff_ro: bool,
     loaded_kc: Option<kube.Kubeconfig>,
     now_secs: i64,
 ) -> u8
@@ -310,9 +460,7 @@ priv fn run_tui_live(
         title: "bloody-k8s — $ctx_name",
     }
     let init_mode = if sys_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
-    let rt = tui.Runtime.new<Msg>(120u16, 36u16, init_mode, caps, run_cfg)
     let base_cfg = cfg.clone()
-    let eff_ro = opts.read_only || cfg.read_only
     let eff_ns: Option<str> = if opts.all_namespaces {
         .None
     } else if opts.r#namespace.is_some() {
@@ -330,6 +478,7 @@ priv fn run_tui_live(
         now_secs,
     )
     state.read_only_locked = opts.read_only
+    state.write_override = opts.write_mode
     state.system_is_light = sys_light
     state.apply_config(cfg)
     if opts.theme is .Some(t) {
@@ -365,6 +514,7 @@ priv fn run_tui_live(
     let worker_ro = eff_ro
     let worker_client = client
     let worker_ctx = ctx_name
+    let pf_pids: Map<u64, i64> = Map.new()
 
     let status = 0i32
     scope {
@@ -380,46 +530,63 @@ priv fn run_tui_live(
             )
         }
 
-        status = tui.run(
-            mut rt,
-            mut state,
-            run_cfg,
-            wch,
-            rx_ch,
-            { mut st, mut v =>
-                let live_now = std.sys.Clock.wall().ns / 1_000_000_000i64
-                if live_now > st.now_secs {
-                    st.now_secs = live_now
-                }
-                if st.loading {
-                    st.spinner_frame += 1
-                }
-                draw_app(mut st, mut v)
-                flush_pending_cmds(mut st, cmd_sink)
-            },
-            { mut st, move msg =>
-                let act = handle_msg(mut st, move msg)
-                flush_pending_cmds(mut st, cmd_sink)
-                act
-            },
-            { mut st, ev, rx =>
-                let act = handle_event(mut st, ev, rx)
-                flush_pending_clipboard(mut st)
-                if st.config_dirty {
-                    if cfg_path is .Some(cp) {
-                        let _ = save_config_to_path(cp, build_persisted_config(st, base_cfg, opts))
+        loop () {
+            let rt = tui.Runtime.new<Msg>(120u16, 36u16, init_mode, caps, run_cfg)
+            status = tui.run(
+                mut rt,
+                mut state,
+                run_cfg,
+                wch,
+                rx_ch,
+                { mut st, mut v =>
+                    let live_now = std.sys.Clock.wall().ns / 1_000_000_000i64
+                    if live_now > st.now_secs {
+                        st.now_secs = live_now
                     }
-                    st.config_dirty = false
-                }
-                flush_pending_cmds(mut st, cmd_sink)
-                act
-            },
-        )
+                    if st.loading {
+                        st.spinner_frame += 1
+                    }
+                    draw_app(mut st, mut v)
+                    flush_pending_cmds(mut st, cmd_sink)
+                },
+                { mut st, move msg =>
+                    let act = handle_msg(mut st, move msg)
+                    flush_pending_cmds(mut st, cmd_sink)
+                    act
+                },
+                { mut st, ev, rx =>
+                    let act = handle_event(mut st, ev, rx)
+                    flush_pending_clipboard(mut st)
+                    flush_pending_port_forwards(mut st, mut pf_pids)
+                    if st.config_dirty {
+                        if cfg_path is .Some(cp) {
+                            let _ = save_config_to_path(cp, build_persisted_config(st, base_cfg, opts))
+                        }
+                        st.config_dirty = false
+                    }
+                    flush_pending_cmds(mut st, cmd_sink)
+                    if st.pending_shell_cmd.is_some() {
+                        tui.Action.Quit
+                    } else {
+                        act
+                    }
+                },
+            )
+            if std.mem.take(mut state.pending_shell_cmd) is .Some(shell_args) {
+                run_interactive_shell_cmd(shell_args)
+                state.reload_current()
+                flush_pending_cmds(mut state, cmd_sink)
+                continue
+            }
+            break
+        }
 
         std.sync.Channel.close(cmd_ch)
         std.sync.Sink.release(move cmd_sink)
         std.tasks.Task.join_ok(move worker)
     }
+
+    stop_all_port_forwards(mut pf_pids)
 
     // Persist snapshot for instant <1ms cold-start on next launch (never persists Secrets).
     if snapshot_path_for_context(state.context_name) is .Some(sp) {
@@ -464,6 +631,18 @@ pub fn main() -> u8 {
             if (try std.sys.Stdio.write_out(usage_text())) is .Err(_) {}
             return 0u8
         }
+        if opts.show_version {
+            if (try std.sys.Stdio.write_out(banner())) is .Err(_) {}
+            return 0u8
+        }
+        if opts.completion_shell is .Some(sh) {
+            if completion_script(sh) is .Some(script) {
+                if (try std.sys.Stdio.write_out(script)) is .Err(_) {}
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("bloody-k8s: unsupported shell '$sh' (expected: zsh, bash, or fish)")
+            return 2u8
+        }
 
         let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
         let cfg_path = if opts.config_path.is_some() { opts.config_path.clone() } else { default_config_path() }
@@ -477,6 +656,57 @@ pub fn main() -> u8 {
                 }
             }
         }
+
+        if opts.show_info {
+            let ctx_name = if opts.context is .Some(c) {
+                c
+            } else {
+                let kc_res = if opts.kubeconfig is .Some(p) {
+                    try kube.Kubeconfig.from_file(p)
+                } else {
+                    try kube.Kubeconfig.load()
+                }
+                if kc_res is .Ok(kc) { kc.current_context ?? "" } else { "" }
+            }
+            let eff_ro = effective_read_only(opts, cfg, ctx_name)
+            let cache_dir = if std.sys.Env.var("HOME") is .Some(home) {
+                if home.is_empty() { "" } else { "$home/.cache/bloody-k8s" }
+            } else {
+                ""
+            }
+            let report = format_info_report(
+                APP_VERSION,
+                kube.VERSION,
+                cfg_path ?? "",
+                cache_dir,
+                ctx_name,
+                eff_ro,
+                cfg.readonly_contexts,
+            )
+            if (try std.sys.Stdio.write_out(report)) is .Err(_) {}
+            return 0u8
+        }
+
+        if opts.check_only {
+            match load_live_client(opts, cfg) {
+                .Ok((client, ctx_name, _eff_ro, _loaded_kc)) => {
+                    let pool_h = curl_pool_create(client.config().tls)
+                    let pool_state = std.sync.Shared.new_mutex(NativePoolState.new(pool_h))
+                    let code = provide { FastCurlHttpClient(pool_state) } {
+                        run_headless_check(client, ctx_name)
+                    }
+                    pool_state.with_mutex { mut ps => free_all_live(mut ps) }
+                    std.sync.Shared.release_mutex(move pool_state)
+                    curl_pool_destroy(pool_h)
+                    return code
+                },
+                .Err(err_msg) => {
+                    std.sys.Stdio.eprintln("bloody-k8s --check: could not load Kubernetes config ($err_msg)")
+                    return 1u8
+                },
+            }
+        }
+
         let sys_light = detect_system_is_light()
 
         if opts.bench {
@@ -487,10 +717,9 @@ pub fn main() -> u8 {
             return run_tui_demo(opts, cfg, cfg_path, sys_light, now_secs)
         }
 
-        let eff_ro = opts.read_only || cfg.read_only
-        match load_live_client(opts, eff_ro) {
-            .Ok((client, ctx_name, _ca_pem, loaded_kc)) => {
-                run_tui_live(opts, cfg, cfg_path, sys_light, client, ctx_name, loaded_kc, now_secs)
+        match load_live_client(opts, cfg) {
+            .Ok((client, ctx_name, eff_ro, loaded_kc)) => {
+                run_tui_live(opts, cfg, cfg_path, sys_light, client, ctx_name, eff_ro, loaded_kc, now_secs)
             },
             .Err(err_msg) => {
                 std.sys.Stdio.eprintln("bloody-k8s: could not load Kubernetes config ($err_msg)")

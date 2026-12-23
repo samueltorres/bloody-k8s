@@ -1,0 +1,225 @@
+namespace bloody_k8s
+
+priv fn pf_test_obj(
+    api_version: str,
+    kind: str,
+    ns: Option<str>,
+    name: str,
+    spec_json: str,
+    annotations: Vec<(str, str)> = [],
+) -> kube.DynamicObject {
+    let amap: Map<str, str> = Map.new()
+    for i in 0u64..annotations.len() {
+        let (k, v) = annotations[i]
+        amap.insert(k.clone(), v.clone())
+    }
+    let data: Map<str, str> = Map.new()
+    if !spec_json.is_empty() {
+        data.insert("spec", spec_json.clone())
+    }
+    kube.DynamicObject {
+        types: .Some(kube.TypeMeta { api_version: api_version.clone(), kind: kind.clone() }),
+        metadata: kube.ObjectMeta {
+            name: .Some(name.clone()),
+            r#namespace: ns.clone(),
+            uid: .Some("uid-pf-test"),
+            creation_timestamp: .None,
+            labels: Map.new(),
+            annotations: amap,
+        },
+        data,
+    }
+}
+
+test "suggest_local_port maps privileged ports and preserves unprivileged ports" {
+    assert suggest_local_port(80u16) == 8080u16
+    assert suggest_local_port(443u16) == 8443u16
+    assert suggest_local_port(22u16) == 8022u16
+    assert suggest_local_port(1023u16) == 9023u16
+    assert suggest_local_port(1024u16) == 1024u16
+    assert suggest_local_port(8080u16) == 8080u16
+    assert suggest_local_port(5432u16) == 5432u16
+}
+
+test "is_port_forwardable_kind is case-insensitive and matches supported kinds" {
+    assert is_port_forwardable_kind("Pod")
+    assert is_port_forwardable_kind("pod")
+    assert is_port_forwardable_kind("SERVICE")
+    assert is_port_forwardable_kind("Deployment")
+    assert is_port_forwardable_kind("StatefulSet")
+    assert is_port_forwardable_kind("DaemonSet")
+    assert is_port_forwardable_kind("ReplicaSet")
+
+    assert !is_port_forwardable_kind("ConfigMap")
+    assert !is_port_forwardable_kind("Secret")
+    assert !is_port_forwardable_kind("Node")
+    assert !is_port_forwardable_kind("Ingress")
+}
+
+test "port_forward_target_ref maps well-known plurals to short prefixes" {
+    assert port_forward_target_ref("pods", "api-0") == "pod/api-0"
+    assert port_forward_target_ref("services", "web") == "svc/web"
+    assert port_forward_target_ref("deployments", "frontend") == "deploy/frontend"
+    assert port_forward_target_ref("statefulsets", "db") == "sts/db"
+    assert port_forward_target_ref("daemonsets", "agent") == "ds/agent"
+    assert port_forward_target_ref("replicasets", "web-abc") == "rs/web-abc"
+    assert port_forward_target_ref("customs", "item-1") == "customs/item-1"
+}
+
+test "extract_forwardable_ports extracts and deduplicates Service, Pod, and Deployment ports" {
+    let svc_kind = ResourceKind {
+        api_resource: kube.ApiResource.new("", "v1", "Service", "services", kube.Scope.Namespaced),
+        singular: "service",
+        short_names: ["svc"],
+        category: "network",
+    }
+    let svc = pf_test_obj(
+        "v1",
+        "Service",
+        .Some("default"),
+        "web",
+        "{\"ports\":[{\"name\":\"http\",\"port\":80},{\"name\":\"https\",\"port\":443,\"protocol\":\"TCP\"},{\"name\":\"dup-http\",\"port\":80,\"protocol\":\"TCP\"},{\"port\":8080}]}",
+    )
+    let svc_ports = extract_forwardable_ports(svc, svc_kind)
+    assert svc_ports.len() == 3u64
+    assert svc_ports[0] == ForwardablePort {
+        label: "http (80 → 8080/TCP)",
+        remote_port: 80u16,
+        local_port: 8080u16,
+        protocol: "TCP",
+    }
+    assert svc_ports[1] == ForwardablePort {
+        label: "https (443 → 8443/TCP)",
+        remote_port: 443u16,
+        local_port: 8443u16,
+        protocol: "TCP",
+    }
+    assert svc_ports[2] == ForwardablePort {
+        label: "8080/TCP",
+        remote_port: 8080u16,
+        local_port: 8080u16,
+        protocol: "TCP",
+    }
+
+    let pod_kind = ResourceKind {
+        api_resource: kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced),
+        singular: "pod",
+        short_names: ["po"],
+        category: "workloads",
+    }
+    let pod = pf_test_obj(
+        "v1",
+        "Pod",
+        .Some("default"),
+        "api-1",
+        "{\"containers\":[{\"name\":\"app\",\"ports\":[{\"name\":\"grpc\",\"containerPort\":9090},{\"name\":\"dns\",\"containerPort\":53,\"protocol\":\"UDP\"}]},{\"name\":\"sidecar\",\"ports\":[{\"name\":\"dup\",\"containerPort\":9090,\"protocol\":\"TCP\"}]}]}",
+    )
+    let pod_ports = extract_forwardable_ports(pod, pod_kind)
+    assert pod_ports.len() == 2u64
+    assert pod_ports[0] == ForwardablePort {
+        label: "grpc (9090/TCP)",
+        remote_port: 9090u16,
+        local_port: 9090u16,
+        protocol: "TCP",
+    }
+    assert pod_ports[1] == ForwardablePort {
+        label: "dns (53 → 8053/UDP)",
+        remote_port: 53u16,
+        local_port: 8053u16,
+        protocol: "UDP",
+    }
+
+    let dep_kind = ResourceKind {
+        api_resource: kube.ApiResource.new("apps", "v1", "Deployment", "deployments", kube.Scope.Namespaced),
+        singular: "deployment",
+        short_names: ["deploy"],
+        category: "workloads",
+    }
+    let dep = pf_test_obj(
+        "apps/v1",
+        "Deployment",
+        .Some("prod"),
+        "gateway",
+        "{\"template\":{\"spec\":{\"containers\":[{\"name\":\"gw\",\"ports\":[{\"name\":\"web\",\"containerPort\":8080}]}]}}}",
+    )
+    let dep_ports = extract_forwardable_ports(dep, dep_kind)
+    assert dep_ports.len() == 1u64
+    assert dep_ports[0].remote_port == 8080u16
+    assert dep_ports[0].local_port == 8080u16
+    assert dep_ports[0].label == "web (8080/TCP)"
+}
+
+test "build_port_forward_args handles contexts, demo omission, and namespaces" {
+    let args = build_port_forward_args("prod-east", "payments", "services", "checkout", 8080u16, 80u16)
+    assert args == ["kubectl", "--context", "prod-east", "-n", "payments", "port-forward", "svc/checkout", "8080:80"]
+
+    let demo_args = build_port_forward_args("demo", "default", "pods", "web-0", 9000u16, 9000u16)
+    assert demo_args == ["kubectl", "-n", "default", "port-forward", "pod/web-0", "9000:9000"]
+
+    let demo_suffix = build_port_forward_args("local (demo)", "", "deployments", "api", 8443u16, 443u16)
+    assert demo_suffix == ["kubectl", "port-forward", "deploy/api", "8443:443"]
+}
+
+test "default_pod_container prefers annotation over first container" {
+    let annotated = pf_test_obj(
+        "v1",
+        "Pod",
+        .Some("default"),
+        "mesh-pod",
+        "{\"containers\":[{\"name\":\"istio-proxy\"},{\"name\":\"app\"}]}",
+        [("kubectl.kubernetes.io/default-container", "app")],
+    )
+    assert default_pod_container(annotated) == .Some("app")
+
+    let fallback = pf_test_obj(
+        "v1",
+        "Pod",
+        .Some("default"),
+        "plain-pod",
+        "{\"containers\":[{\"name\":\"main\"},{\"name\":\"helper\"}]}",
+    )
+    assert default_pod_container(fallback) == .Some("main")
+
+    let empty_pod = pf_test_obj("v1", "Pod", .Some("default"), "empty-pod", "{}")
+    assert default_pod_container(empty_pod) is .None
+}
+
+test "build_exec_shell_args and build_edit_manifest_args format kubectl invocations" {
+    let exec_args = build_exec_shell_args("prod-ctx", "default", "api-0", .Some("app"))
+    assert exec_args == [
+        "kubectl",
+        "--context",
+        "prod-ctx",
+        "-n",
+        "default",
+        "exec",
+        "-it",
+        "api-0",
+        "-c",
+        "app",
+        "--",
+        "sh",
+        "-c",
+        "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi",
+    ]
+
+    let exec_demo = build_exec_shell_args("cluster (demo)", "kube-system", "coredns-1", .None)
+    assert exec_demo == [
+        "kubectl",
+        "-n",
+        "kube-system",
+        "exec",
+        "-it",
+        "coredns-1",
+        "--",
+        "sh",
+        "-c",
+        "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi",
+    ]
+
+    let edit_ns = build_edit_manifest_args("prod-ctx", .Some("payments"), "deployments", "checkout")
+    assert edit_ns == ["kubectl", "--context", "prod-ctx", "-n", "payments", "edit", "deployments", "checkout"]
+
+    let edit_cluster = build_edit_manifest_args("demo", .None, "nodes", "worker-1")
+    assert edit_cluster == ["kubectl", "edit", "nodes", "worker-1"]
+}

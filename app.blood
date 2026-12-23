@@ -22,6 +22,7 @@ pub enum ViewMode {
     Triage,
     Rollout,
     Diff,
+    PortForwards,
 }
 
 /// Active modal/palette overlay.
@@ -35,6 +36,7 @@ pub enum OverlayMode {
     ContextPicker,
     ThemePicker,
     ConfirmDelete,
+    PortForwardPicker,
     Help,
 }
 
@@ -203,6 +205,22 @@ pub struct AppState {
     pub pending_cmds: Vec<BackendCmd>,
     pub list_gen: u64,
     pub viewport_rows: u64,
+
+    // v0.2.0 features: fault-only filter, metrics, per-context read-only, port-forwards, shell/edit, help filter
+    pub fault_only: bool = false,
+    pub metrics: ClusterMetrics = ClusterMetrics.empty(),
+    pub readonly_contexts: Vec<str> = [],
+    pub write_override: bool = false,
+    pub active_port_forwards: Vec<ActivePortForward> = [],
+    pub next_pf_id: u64 = 1u64,
+    pub pf_picker_ports: Vec<ForwardablePort> = [],
+    pub pf_picker_target: Option<(str, str, str)> = .None,
+    pub pf_cursor: u64 = 0u64,
+    pub pending_pf_starts: Vec<ActivePortForward> = [],
+    pub pending_pf_stops: Vec<u64> = [],
+    pub pending_shell_cmd: Option<Vec<str>> = .None,
+    pub help_filter: str = "",
+    pub help_filtering: bool = false,
 }
 
 /// Creates a new `AppState` in either demo mode or live cluster mode.
@@ -320,6 +338,7 @@ pub fn AppState.new(
         pending_cmds: [],
         list_gen: 0,
         viewport_rows: 20,
+        metrics: if demo_mode { demo_cluster_metrics() } else { ClusterMetrics.empty() },
     }
 
     if demo_mode {
@@ -382,6 +401,7 @@ pub fn AppState.apply_config(mut s: AppState, cfg: AppConfig) {
     s.custom_colors = cfg.custom_colors.clone()
     s.custom_views = cfg.views.clone()
     s.view_pins = cfg.pins.clone()
+    s.readonly_contexts = cfg.readonly_contexts.clone()
     if s.active_custom_view().is_some() {
         s.custom_col_titles = .None
         s.apply_initial_view_sort()
@@ -413,6 +433,7 @@ pub fn AppState.to_config(s: AppState) -> AppConfig {
         theme: s.theme_name.clone(),
         appearance: s.appearance.id(),
         read_only: s.read_only,
+        readonly_contexts: s.readonly_contexts.clone(),
         default_namespace: s.active_namespace.clone(),
         default_resource: .Some(s.active_kind.api_resource.plural.clone()),
         custom_colors: s.custom_colors.clone(),
@@ -455,6 +476,13 @@ pub fn AppState.queue_live_list(mut s: AppState, silent: bool = false) {
     s.pending_cmds.push(BackendCmd.FetchEvents {
         r#namespace: s.active_namespace.clone(),
     })
+    if s.active_kind.api_resource.group.is_empty()
+        && (s.active_kind.api_resource.kind == "Pod" || s.active_kind.api_resource.kind == "Node")
+    {
+        s.pending_cmds.push(BackendCmd.FetchMetrics {
+            r#namespace: s.active_namespace.clone(),
+        })
+    }
 }
 
 /// Silently pre-warms all 9 hot cluster resources in ONE single HTTP/2-multiplexed batch
@@ -563,7 +591,26 @@ pub fn AppState.sync_cached_cols(mut s: AppState) {
     if s.active_custom_view() is .Some(v) {
         s.cached_cols = effective_columns_for_kind(s.active_kind, s.active_namespace.is_none(), .Some(v), s.wide_mode)
     } else if s.custom_col_titles is .Some(titles) {
-        s.cached_cols = table_cols_from_titles(titles)
+        let cols = table_cols_from_titles(titles)
+        if s.metrics.available
+            && s.active_kind.api_resource.group.is_empty()
+            && (s.active_kind.api_resource.kind == "Pod" || s.active_kind.api_resource.kind == "Node")
+        {
+            let has_cpu = false
+            let has_mem = false
+            for i in 0u64..cols.len() {
+                let tl = ascii_lower(cols[i].title)
+                if tl == "cpu" { has_cpu = true }
+                if tl == "mem" { has_mem = true }
+            }
+            if !has_cpu {
+                cols.push(tui.kit.TableCol { title: "CPU", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+            }
+            if !has_mem {
+                cols.push(tui.kit.TableCol { title: "MEM", width: tui.Sizing.fixed(8), align: tui.TextAlign.End })
+            }
+        }
+        s.cached_cols = cols
     } else {
         s.cached_cols = columns_for_kind(s.active_kind, s.active_namespace.is_none())
     }
@@ -573,13 +620,21 @@ pub fn AppState.sync_cached_cols(mut s: AppState) {
 /// preserving the currently selected row by UID across refreshes.
 pub fn AppState.rebuild_rows(mut s: AppState) {
     s.sync_cached_cols()
+    let col_titles: Vec<str> = Vec.with_capacity(s.cached_cols.len())
+    for i in 0u64..s.cached_cols.len() {
+        col_titles.push(s.cached_cols[i].title.clone())
+    }
+    apply_metrics_to_rows(s.active_kind, s.metrics, col_titles, mut s.all_rows)
     let prev_uid: Option<str> = if s.selected_row() is .Some(r) { .Some(r.uid) } else { .None }
-    let fq = ascii_lower(s.filter_query.trim())
+    let fq = s.filter_query.trim()
     let filtered: Vec<ResourceRow> = Vec.with_capacity(s.all_rows.len())
 
     for i in 0u64..s.all_rows.len() {
         let row = s.all_rows[i]
-        if fq.is_empty() || row.search_key.contains(fq) {
+        if s.fault_only && !row_is_fault(row) {
+            continue
+        }
+        if fq.is_empty() || row_matches_filter(row, col_titles, fq) {
             filtered.push(row.clone())
         }
     }
@@ -2078,6 +2133,186 @@ pub fn AppState.run_col_command(mut s: AppState, raw_args: str) {
     s.set_toast(tui.kit.ToastKind.Warn, "Unknown :col subcommand '${toks[0]}' (use add, remove, replace, sort, reset)")
 }
 
+/// Toggles fault-only row filtering (`Ctrl+Z` / `:faults`).
+pub fn AppState.toggle_fault_only(mut s: AppState) {
+    s.fault_only = !s.fault_only
+    s.rebuild_rows()
+    if s.fault_only {
+        s.set_toast(tui.kit.ToastKind.Warn, "Fault-only filter ON")
+    } else {
+        s.set_toast(tui.kit.ToastKind.Info, "Fault-only filter OFF")
+    }
+}
+
+/// Drills from a `CustomResourceDefinition` object into its custom resource list, registering
+/// the target `ResourceKind` in `s.catalog` if not already present.
+pub fn AppState.drill_into_crd_object(mut s: AppState, obj: kube.DynamicObject) -> bool {
+    let .Some(target_kind) = crd_object_to_resource_kind(obj) else {
+        return false
+    }
+    let exists = for i in 0u64..s.catalog.len() {
+        let rk = s.catalog[i]
+        if rk.api_resource.group == target_kind.api_resource.group
+            && rk.api_resource.plural == target_kind.api_resource.plural
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    if !exists {
+        s.catalog.push(target_kind.clone())
+    }
+    s.switch_kind(target_kind)
+    true
+}
+
+/// Opens the Port-Forward picker modal (`f`) for the selected Pod, Service, or workload.
+pub fn AppState.open_port_forward_picker(mut s: AppState) {
+    if !is_port_forwardable_kind(s.active_kind.api_resource.kind) {
+        s.set_toast(tui.kit.ToastKind.Info, "Port-forward applies to Pods, Services, Deployments, StatefulSets, DaemonSets, ReplicaSets")
+        return
+    }
+    let .Some(obj) = s.selected_object() else { return }
+    let name = (obj.metadata.name ?? "").clone()
+    let ns = (obj.metadata.r#namespace ?? "default").clone()
+    if name.is_empty() {
+        return
+    }
+    let ports = extract_forwardable_ports(obj, s.active_kind)
+    if ports.is_empty() {
+        ports.push(ForwardablePort {
+            label: "custom (8080/TCP)",
+            remote_port: 8080u16,
+            local_port: 8080u16,
+            protocol: "TCP",
+        })
+    }
+    s.pf_picker_ports = ports
+    s.pf_picker_target = .Some((s.active_kind.api_resource.plural.clone(), ns, name))
+    s.picker_cursor = 0
+    s.overlay = OverlayMode.PortForwardPicker
+}
+
+/// Starts the highlighted port-forward from `OverlayMode.PortForwardPicker` (`Enter`).
+pub fn AppState.start_selected_port_forward(mut s: AppState) {
+    let .Some((plural, ns, name)) = s.pf_picker_target else {
+        s.overlay = OverlayMode.None
+        return
+    }
+    if s.pf_picker_ports.is_empty() || s.picker_cursor >= s.pf_picker_ports.len() {
+        s.overlay = OverlayMode.None
+        return
+    }
+    let fp = s.pf_picker_ports[s.picker_cursor]
+    let target_ref = port_forward_target_ref(plural, name)
+    let pf_id = s.next_pf_id
+    s.next_pf_id += 1u64
+    let pf = ActivePortForward {
+        id: pf_id,
+        kind_plural: plural.clone(),
+        target_ref: target_ref.clone(),
+        r#namespace: ns.clone(),
+        name: name.clone(),
+        local_port: fp.local_port,
+        remote_port: fp.remote_port,
+        status: if s.demo_mode { "Active (demo)" } else { "Starting..." },
+        pid: 0i64,
+        demo: s.demo_mode,
+    }
+    s.active_port_forwards.push(pf.clone())
+    if !s.demo_mode {
+        s.pending_pf_starts.push(pf)
+    }
+    s.overlay = OverlayMode.None
+    s.pf_picker_target = .None
+    s.set_toast(tui.kit.ToastKind.Ok, "Port-forward localhost:${fp.local_port} → $target_ref:${fp.remote_port}")
+}
+
+/// Opens the Active Port-Forwards management view (`F` / `:pf`).
+pub fn AppState.open_port_forwards(mut s: AppState) {
+    s.pf_cursor = 0
+    s.view_mode = ViewMode.PortForwards
+    s.overlay = OverlayMode.None
+}
+
+/// Stops the highlighted active port-forward in `ViewMode.PortForwards` (`d` / `Del` / `Ctrl+X`).
+pub fn AppState.stop_selected_port_forward(mut s: AppState) {
+    if s.active_port_forwards.is_empty() || s.pf_cursor >= s.active_port_forwards.len() {
+        return
+    }
+    let target = s.active_port_forwards[s.pf_cursor].clone()
+    let kept: Vec<ActivePortForward> = []
+    for i in 0u64..s.active_port_forwards.len() {
+        if i != s.pf_cursor {
+            kept.push(s.active_port_forwards[i].clone())
+        }
+    }
+    s.active_port_forwards = kept
+    if !target.demo {
+        s.pending_pf_stops.push(target.id)
+    }
+    if !s.active_port_forwards.is_empty() && s.pf_cursor >= s.active_port_forwards.len() {
+        s.pf_cursor = s.active_port_forwards.len() - 1
+    } else if s.active_port_forwards.is_empty() {
+        s.pf_cursor = 0
+    }
+    s.set_toast(tui.kit.ToastKind.Info, "Stopped port-forward localhost:${target.local_port} → ${target.target_ref}")
+}
+
+/// Launches an interactive shell (`E` / `:shell` / `:exec`) into the selected Pod.
+pub fn AppState.trigger_pod_shell(mut s: AppState) {
+    if s.read_only {
+        s.set_toast(tui.kit.ToastKind.Warn, "Read-only mode: shell blocked")
+        return
+    }
+    if !s.active_kind.api_resource.group.is_empty() || s.active_kind.api_resource.kind != "Pod" {
+        s.set_toast(tui.kit.ToastKind.Info, "Interactive shell ('E') applies to Pods")
+        return
+    }
+    let .Some(obj) = s.selected_object() else { return }
+    let name = (obj.metadata.name ?? "").clone()
+    let ns = (obj.metadata.r#namespace ?? "default").clone()
+    if name.is_empty() {
+        return
+    }
+    if s.demo_mode {
+        s.set_toast(tui.kit.ToastKind.Info, "Interactive shell unavailable in --demo mode")
+        return
+    }
+    let ctr = default_pod_container(obj)
+    s.pending_shell_cmd = .Some(build_exec_shell_args(s.context_name, ns, name, ctr))
+}
+
+/// Launches live `$EDITOR` manifest editing (`e` / `:edit`) via `kubectl edit`.
+pub fn AppState.trigger_edit_manifest(mut s: AppState) {
+    if s.read_only {
+        s.set_toast(tui.kit.ToastKind.Warn, "Read-only mode: edit blocked")
+        return
+    }
+    let .Some(obj) = s.selected_object() else { return }
+    let name = (obj.metadata.name ?? "").clone()
+    let ns = (obj.metadata.r#namespace ?? "").clone()
+    if name.is_empty() {
+        return
+    }
+    if s.demo_mode {
+        s.set_toast(tui.kit.ToastKind.Info, "Live edit unavailable in --demo mode")
+        return
+    }
+    let eff_ns: Option<str> = if s.active_kind.is_namespaced() && !ns.is_empty() {
+        .Some(ns)
+    } else {
+        .None
+    }
+    s.pending_shell_cmd = .Some(build_edit_manifest_args(
+        s.context_name,
+        eff_ns,
+        s.active_kind.api_resource.plural,
+        name,
+    ))
+}
+
 priv fn is_exact_palette_command(low: str) -> bool {
     low == "auto"
         || low == "light"
@@ -2122,6 +2357,12 @@ priv fn is_exact_palette_command(low: str) -> bool {
         || low == "back"
         || low == "forward"
         || low == "wide"
+        || low == "faults"
+        || low == "pf"
+        || low == "port-forwards"
+        || low == "shell"
+        || low == "exec"
+        || low == "edit"
 }
 
 /// Executes a `:command` palette command string.
@@ -2136,6 +2377,8 @@ pub fn AppState.run_command(mut s: AppState, raw_cmd: str) -> tui.Action {
         return tui.Action.Quit
     }
     if low == "help" {
+        s.help_filter = ""
+        s.help_filtering = false
         s.overlay = OverlayMode.Help
         return tui.Action.Redraw
     }
@@ -2253,6 +2496,22 @@ pub fn AppState.run_command(mut s: AppState, raw_cmd: str) -> tui.Action {
     }
     if low == "wide" {
         s.toggle_wide_mode()
+        return tui.Action.Redraw
+    }
+    if low == "faults" {
+        s.toggle_fault_only()
+        return tui.Action.Redraw
+    }
+    if low == "pf" || low == "port-forwards" {
+        s.open_port_forwards()
+        return tui.Action.Redraw
+    }
+    if low == "shell" || low == "exec" {
+        s.trigger_pod_shell()
+        return tui.Action.Redraw
+    }
+    if low == "edit" {
+        s.trigger_edit_manifest()
         return tui.Action.Redraw
     }
     if low == "col" || low == "columns" || low.starts_with("col ") || low.starts_with("columns ") {
@@ -2402,6 +2661,10 @@ pub fn handle_msg(mut s: AppState, move msg: Msg) -> tui.Action {
                         s.events = events
                     }
                 },
+                BackendReply.MetricsLoaded { metrics } => {
+                    s.metrics = metrics
+                    s.rebuild_rows()
+                },
                 BackendReply.LogsLoaded { pod_name, lines, detail_gen } => {
                     if !(s.view_mode is ViewMode.Logs) {
                         return tui.Action.None
@@ -2421,7 +2684,12 @@ pub fn handle_msg(mut s: AppState, move msg: Msg) -> tui.Action {
                     }
                     let name = (obj.metadata.name ?? "<unnamed>").clone()
                     let ns = (obj.metadata.r#namespace ?? "").clone()
-                    if target_view == 3u8 {
+                    if target_view == 5u8 {
+                        if !s.drill_into_crd_object(obj) {
+                            s.set_toast(tui.kit.ToastKind.Warn, "Could not parse CRD spec for $name")
+                        }
+                        return tui.Action.Redraw
+                    } else if target_view == 3u8 {
                         let pool = s.gather_relation_pool()
                         let rels = compute_relations(s.catalog, s.active_kind, obj, pool, s.events)
                         s.relations = .Some(rels)
@@ -2457,6 +2725,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg) -> tui.Action {
                     s.context_name = context_name.clone()
                     s.cache = Map.new()
                     s.table_cache = Map.new()
+                    s.metrics = ClusterMetrics.empty()
                     s.events = []
                     s.objects = []
                     s.all_rows = []
@@ -2471,6 +2740,13 @@ pub fn handle_msg(mut s: AppState, move msg: Msg) -> tui.Action {
                     s.clear_detail_state()
                     s.view_mode = ViewMode.Table
                     s.overlay = OverlayMode.None
+                    if !s.read_only_locked && !s.write_override {
+                        let next_ro = context_matches_readonly_pattern(s.readonly_contexts, context_name)
+                        if next_ro != s.read_only {
+                            s.read_only = next_ro
+                            s.pending_cmds.push(BackendCmd.SetReadOnly { read_only: next_ro })
+                        }
+                    }
                     s.set_toast(tui.kit.ToastKind.Ok, "Switched context to $context_name")
                     s.pending_cmds.push(BackendCmd.BootstrapMeta)
                     s.pending_cmds.push(BackendCmd.Discover)
@@ -2791,6 +3067,9 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, _rx: [u8]) -> tui.Actio
                 s.overlay = OverlayMode.None
                 if s.demo_mode {
                     s.context_name = next_ctx.clone()
+                    if !s.read_only_locked && !s.write_override {
+                        s.read_only = context_matches_readonly_pattern(s.readonly_contexts, next_ctx)
+                    }
                     s.set_toast(tui.kit.ToastKind.Ok, "Switched context to $next_ctx")
                 } else {
                     s.pending_cmds.push(BackendCmd.SwitchContext { context_name: next_ctx })
@@ -2869,9 +3148,77 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, _rx: [u8]) -> tui.Actio
             }
             return tui.Action.None
         },
-        OverlayMode.Help => {
-            if is_esc || (!ctrl && (code == '?' || code == 'q')) || code == terminal.KEY_ENTER {
+        OverlayMode.PortForwardPicker => {
+            let total = s.pf_picker_ports.len()
+            if is_esc || (!ctrl && code == 'q') {
                 s.overlay = OverlayMode.None
+                s.pf_picker_target = .None
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_UP || (!ctrl && code == 'k') || (ctrl && (code == 'p' || code == 'k')) {
+                if s.picker_cursor > 0 { s.picker_cursor -= 1 }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_DOWN || (!ctrl && code == 'j') || (ctrl && (code == 'n' || code == 'j')) {
+                if total > 0 && s.picker_cursor + 1 < total { s.picker_cursor += 1 }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_ENTER && total > 0 && s.picker_cursor < total {
+                s.start_selected_port_forward()
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        OverlayMode.Help => {
+            if s.help_filtering {
+                if is_esc {
+                    if !s.help_filter.is_empty() {
+                        s.help_filter = ""
+                    } else {
+                        s.help_filtering = false
+                    }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_ENTER {
+                    s.help_filtering = false
+                    return tui.Action.Redraw
+                }
+                if ctrl && code == 'u' {
+                    s.help_filter = ""
+                    return tui.Action.Redraw
+                }
+                if ctrl && code == 'w' {
+                    s.help_filter = pop_last_word(s.help_filter)
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    s.help_filter = pop_last_byte(s.help_filter)
+                    return tui.Action.Redraw
+                }
+                if !ctrl && code >= 32u32 && code <= 126u32 {
+                    push_ascii_char(mut s.help_filter, code)
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+            if !ctrl && code == '/' {
+                s.help_filtering = true
+                return tui.Action.Redraw
+            }
+            if is_esc {
+                if !s.help_filter.is_empty() {
+                    s.help_filter = ""
+                } else {
+                    s.overlay = OverlayMode.None
+                    s.help_filter = ""
+                    s.help_filtering = false
+                }
+                return tui.Action.Redraw
+            }
+            if (!ctrl && (code == '?' || code == 'q')) || code == terminal.KEY_ENTER {
+                s.overlay = OverlayMode.None
+                s.help_filter = ""
+                s.help_filtering = false
                 return tui.Action.Redraw
             }
             return tui.Action.None
@@ -3013,6 +3360,46 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, _rx: [u8]) -> tui.Actio
         }
         let half_page = if s.viewport_rows > 2 { s.viewport_rows / 2 } else { 1u64 }
         let full_page = if s.viewport_rows > 0 { s.viewport_rows } else { 1u64 }
+        if s.view_mode is ViewMode.PortForwards {
+            let total_pf = s.active_port_forwards.len()
+            if code == terminal.KEY_DOWN || (!ctrl && code == 'j') {
+                s.pf_cursor = step_cursor_down(s.pf_cursor, total_pf, 1u64)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_UP || (!ctrl && code == 'k') {
+                s.pf_cursor = step_cursor_up(s.pf_cursor, 1u64)
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'd' {
+                s.pf_cursor = step_cursor_down(s.pf_cursor, total_pf, half_page)
+                return tui.Action.Redraw
+            }
+            if ctrl && code == 'u' {
+                s.pf_cursor = step_cursor_up(s.pf_cursor, half_page)
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'g') || code == terminal.KEY_HOME {
+                s.pf_cursor = 0
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'G') || code == terminal.KEY_END {
+                if total_pf > 0 {
+                    s.pf_cursor = total_pf - 1
+                }
+                return tui.Action.Redraw
+            }
+            if (!ctrl && code == 'd') || code == terminal.KEY_DELETE || (ctrl && (code == 'x' || code == 'X')) {
+                s.stop_selected_port_forward()
+                return tui.Action.Redraw
+            }
+            if !ctrl && code == ':' {
+                s.palette_input = ""
+                s.palette_cursor = 0
+                s.overlay = OverlayMode.CommandPalette
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        }
         if s.view_mode is ViewMode.Diff {
             let total_df = if s.diff_report is .Some(rep) { rep.changes.len() } else { 0u64 }
             if code == terminal.KEY_DOWN || (!ctrl && code == 'j') {
@@ -3363,7 +3750,29 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, _rx: [u8]) -> tui.Actio
         return tui.Action.Redraw
     }
     if !ctrl && code == '?' {
+        s.help_filter = ""
+        s.help_filtering = false
         s.overlay = OverlayMode.Help
+        return tui.Action.Redraw
+    }
+    if ctrl && (code == 'z' || code == 'Z') {
+        s.toggle_fault_only()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'f' {
+        s.open_port_forward_picker()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'F' {
+        s.open_port_forwards()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'E' {
+        s.trigger_pod_shell()
+        return tui.Action.Redraw
+    }
+    if !ctrl && code == 'e' {
+        s.trigger_edit_manifest()
         return tui.Action.Redraw
     }
     // Neovim half-page / full-page / viewport motions in Table view
@@ -3477,7 +3886,32 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, _rx: [u8]) -> tui.Actio
         s.selected_uids = Set.new()
         return tui.Action.Redraw
     }
-    if (!ctrl && code == 'y') || code == terminal.KEY_ENTER {
+    if !ctrl && code == 'y' {
+        s.open_yaml()
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if s.active_kind.api_resource.plural == "customresourcedefinitions" {
+            if s.selected_object() is .Some(obj) {
+                if s.drill_into_crd_object(obj) {
+                    return tui.Action.Redraw
+                }
+                if !s.demo_mode && obj.data.contains("_table_summary") {
+                    let name = (obj.metadata.name ?? "").clone()
+                    if !name.is_empty() {
+                        s.detail_gen += 1
+                        s.pending_cmds.push(BackendCmd.FetchOne {
+                            api_resource: s.active_kind.api_resource.clone(),
+                            r#namespace: .None,
+                            name,
+                            target_view: 5u8,
+                            detail_gen: s.detail_gen,
+                        })
+                        return tui.Action.Redraw
+                    }
+                }
+            }
+        }
         s.open_yaml()
         return tui.Action.Redraw
     }

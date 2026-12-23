@@ -329,18 +329,20 @@ pub fn short_flux_revision(rev: str) -> str {
 pub fn columns_for_kind(kind: ResourceKind, all_namespaces: bool) -> Vec<tui.kit.TableCol> {
     let cols: Vec<tui.kit.TableCol> = []
     if all_namespaces && kind.is_namespaced() {
-        cols.push(tui.kit.TableCol { title: "NAMESPACE", width: tui.Sizing.fixed(14) })
+        cols.push(tui.kit.TableCol { title: "NAMESPACE", width: tui.Sizing.fixed(11) })
     }
     let k = kind.api_resource.kind
     let g = kind.api_resource.group
     if g.is_empty() && k == "Pod" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
-        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(7), align: tui.TextAlign.Center })
-        cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(18) })
+        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(5), align: tui.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(16) })
         cols.push(tui.kit.TableCol { title: "RESTARTS", width: tui.Sizing.fixed(8), align: tui.TextAlign.End })
-        cols.push(tui.kit.TableCol { title: "IP", width: tui.Sizing.fixed(15) })
-        cols.push(tui.kit.TableCol { title: "NODE", width: tui.Sizing.fixed(16) })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "IP", width: tui.Sizing.fixed(10) })
+        cols.push(tui.kit.TableCol { title: "NODE", width: tui.Sizing.fixed(12) })
+        cols.push(tui.kit.TableCol { title: "CPU", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "MEM", width: tui.Sizing.fixed(8), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(5), align: tui.TextAlign.End })
     } else if g == "apps" && k == "Deployment" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
         cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(9), align: tui.TextAlign.Center })
@@ -384,6 +386,8 @@ pub fn columns_for_kind(kind: ResourceKind, all_namespaces: bool) -> Vec<tui.kit
         cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(12) })
         cols.push(tui.kit.TableCol { title: "ROLES", width: tui.Sizing.fixed(16) })
         cols.push(tui.kit.TableCol { title: "VERSION", width: tui.Sizing.fixed(12) })
+        cols.push(tui.kit.TableCol { title: "CPU", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "MEM", width: tui.Sizing.fixed(8), align: tui.TextAlign.End })
         cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
     } else if g.is_empty() && k == "Namespace" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
@@ -495,6 +499,12 @@ pub fn project_object(
         cells.push(node.clone())
         tones.push(CellTone.Quiet)
         sort_keys.push(SortKey.Text { val: ascii_lower(node) })
+        cells.push("-")
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Num { val: -1i64 })
+        cells.push("-")
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Num { val: -1i64 })
         cells.push(age)
         tones.push(CellTone.Quiet)
         sort_keys.push(age_key)
@@ -713,6 +723,12 @@ pub fn project_object(
         cells.push(ver.clone())
         tones.push(CellTone.Quiet)
         sort_keys.push(SortKey.Text { val: ascii_lower(ver) })
+        cells.push("-")
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Num { val: -1i64 })
+        cells.push("-")
+        tones.push(CellTone.Quiet)
+        sort_keys.push(SortKey.Num { val: -1i64 })
         cells.push(age)
         tones.push(CellTone.Quiet)
         sort_keys.push(age_key)
@@ -1072,6 +1088,92 @@ pub fn project_object(
     let search_key = ascii_lower(search_blob.to_str() ?? "")
 
     ResourceRow { uid, r#namespace: ns, name, cells, tones, sort_keys, search_key, obj_idx }
+}
+
+/// Applies live or demo CPU/MEM `ClusterMetrics` onto projected `ResourceRow`s for core `Pod` and `Node`.
+pub fn apply_metrics_to_rows(
+    kind: ResourceKind,
+    metrics: ClusterMetrics,
+    col_titles: Vec<str>,
+    mut rows: Vec<ResourceRow>,
+) {
+    if !metrics.available || !kind.api_resource.group.is_empty() {
+        return
+    }
+    let k = kind.api_resource.kind
+    let is_pod = k == "Pod"
+    let is_node = k == "Node"
+    if !is_pod && !is_node {
+        return
+    }
+
+    let cpu_idx: Option<u64> = .None
+    let mem_idx: Option<u64> = .None
+    for i in 0u64..col_titles.len() {
+        let tl = ascii_lower(col_titles[i])
+        if tl == "cpu" && cpu_idx.is_none() {
+            cpu_idx = .Some(i)
+        } else if tl == "mem" && mem_idx.is_none() {
+            mem_idx = .Some(i)
+        }
+    }
+    if cpu_idx.is_none() && mem_idx.is_none() {
+        return
+    }
+
+    let target_len = col_titles.len()
+    for row in mut rows {
+        if row.cells.len() < target_len {
+            let need = target_len - row.cells.len()
+            row.cells.reserve(need)
+            for _ in 0u64..need {
+                row.cells.push("-")
+            }
+        }
+        if row.tones.len() < target_len {
+            let need = target_len - row.tones.len()
+            row.tones.reserve(need)
+            for _ in 0u64..need {
+                row.tones.push(CellTone.Quiet)
+            }
+        }
+        if row.sort_keys.len() < target_len {
+            let start_si = row.sort_keys.len()
+            row.sort_keys.reserve(target_len - start_si)
+            for si in start_si..target_len {
+                let cv = if si < row.cells.len() { row.cells[si] } else { "" }
+                row.sort_keys.push(SortKey.Text { val: ascii_lower(cv) })
+            }
+        }
+        let usage_opt: Option<MetricUsage> = if is_pod {
+            metrics.pods.get_cloned("${row.r#namespace}/${row.name}")
+        } else {
+            metrics.nodes.get_cloned(row.name)
+        }
+        if usage_opt is .Some(u) {
+            if cpu_idx is .Some(ci) {
+                row.cells[ci] = format_cpu_milli(u.cpu_milli)
+                row.tones[ci] = tone_for_cpu_milli(u.cpu_milli, is_node)
+                row.sort_keys[ci] = SortKey.Num { val: u.cpu_milli }
+            }
+            if mem_idx is .Some(mi) {
+                row.cells[mi] = format_mem_bytes(u.mem_bytes)
+                row.tones[mi] = tone_for_mem_bytes(u.mem_bytes, is_node)
+                row.sort_keys[mi] = SortKey.Num { val: u.mem_bytes }
+            }
+        } else {
+            if cpu_idx is .Some(ci) {
+                row.cells[ci] = "-"
+                row.tones[ci] = CellTone.Quiet
+                row.sort_keys[ci] = SortKey.Num { val: -1i64 }
+            }
+            if mem_idx is .Some(mi) {
+                row.cells[mi] = "-"
+                row.tones[mi] = CellTone.Quiet
+                row.sort_keys[mi] = SortKey.Num { val: -1i64 }
+            }
+        }
+    }
 }
 
 priv fn format_ingress_hosts(sp: Option<std.json.Value>) -> str {

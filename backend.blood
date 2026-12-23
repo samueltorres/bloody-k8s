@@ -19,6 +19,9 @@ pub enum BackendCmd {
     FetchEvents {
         r#namespace: Option<str>,
     },
+    FetchMetrics {
+        r#namespace: Option<str>,
+    },
     FetchLogs {
         r#namespace: str,
         pod_name: str,
@@ -139,6 +142,9 @@ pub enum BackendReply {
     EventsLoaded {
         events: Vec<kube.DynamicObject>,
         events_ns: Option<str> = .None,
+    },
+    MetricsLoaded {
+        metrics: ClusterMetrics,
     },
     LogsLoaded {
         pod_name: str,
@@ -761,6 +767,52 @@ priv fn execute_cmd_http(
                 .Err(_) => .None,
             }
         }
+        BackendCmd.FetchMetrics { r#namespace } => {
+            let pods_path = if r#namespace is .Some(ns) {
+                if !ns.is_empty() {
+                    "/apis/metrics.k8s.io/v1beta1/namespaces/$ns/pods"
+                } else {
+                    "/apis/metrics.k8s.io/v1beta1/pods"
+                }
+            } else {
+                "/apis/metrics.k8s.io/v1beta1/pods"
+            }
+            let nodes_path = "/apis/metrics.k8s.io/v1beta1/nodes"
+            let pods_map: Map<str, MetricUsage> = Map.new()
+            let nodes_map: Map<str, MetricUsage> = Map.new()
+            let available = false
+
+            if (try client.build_request(http.Method.Get, pods_path, "", .None, .None)) is .Ok(preq) {
+                if (try client.execute(preq)) is .Ok(presp) {
+                    if presp.status >= 200u16 && presp.status < 300u16 {
+                        let ptxt = std.text.from_utf8_slice(presp.body.view_of()) ?? ""
+                        pods_map = parse_pod_metrics_json(ptxt)
+                        available = true
+                    }
+                }
+            }
+            if (try client.build_request(http.Method.Get, nodes_path, "", .None, .None)) is .Ok(nreq) {
+                if (try client.execute(nreq)) is .Ok(nresp) {
+                    if nresp.status >= 200u16 && nresp.status < 300u16 {
+                        let ntxt = std.text.from_utf8_slice(nresp.body.view_of()) ?? ""
+                        nodes_map = parse_node_metrics_json(ntxt)
+                        available = true
+                    }
+                }
+            }
+
+            if available {
+                .Some(BackendReply.MetricsLoaded {
+                    metrics: ClusterMetrics {
+                        pods: pods_map,
+                        nodes: nodes_map,
+                        available: true,
+                    },
+                })
+            } else {
+                .None
+            }
+        }
         BackendCmd.FetchLogs { r#namespace, pod_name, tail_lines, container, previous, detail_gen } => {
             let lp = kube.LogParams {
                 container: container.clone(),
@@ -1285,4 +1337,92 @@ pub fn run_live_worker(
     let final_pool = session.with_mutex { mut s => s.curl_pool }
     std.sync.Shared.release_mutex(move session)
     curl_pool_destroy(final_pool)
+}
+
+priv fn write_check_line(line: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out("$line\n")) is .Err(_) {}
+}
+
+/// Runs headless cluster connectivity, discovery, and metrics-server checks for `bloody-k8s --check`.
+pub fn run_headless_check(
+    client: kube.Client,
+    context_name: str,
+) -> u8 needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let ok = true
+    write_check_line("bloody-k8s --check (context: $context_name)")
+
+    // 1. Server version probe
+    let t0 = std.sys.Clock.now()
+    let ver_ok = false
+    let ver_detail = ""
+    if (try client.build_request(http.Method.Get, "/version", "", .None, .None)) is .Ok(vreq) {
+        match (try client.execute(vreq)) {
+            .Ok(vresp) => {
+                if vresp.status >= 200u16 && vresp.status < 300u16 {
+                    let vtxt = std.text.from_utf8_slice(vresp.body.view_of()) ?? ""
+                    if (try std.json.decode<kube.ServerVersion>(vtxt)) is .Ok(v) {
+                        ver_detail = if !v.git_version.is_empty() { v.git_version } else { "${v.major}.${v.minor}" }
+                        ver_ok = true
+                    } else {
+                        ver_detail = "HTTP ${vresp.status} (unparseable version payload)"
+                        ver_ok = true
+                    }
+                } else {
+                    ver_detail = "HTTP ${vresp.status}"
+                }
+            },
+            .Err(err) => {
+                ver_detail = format_kube_error(err)
+            },
+        }
+    } else {
+        ver_detail = "failed to build /version request"
+    }
+    let t1 = std.sys.Clock.now()
+    let ver_ms = if t1 > t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+    if ver_ok {
+        write_check_line("  [OK]   apiserver /version: $ver_detail (${ver_ms}ms)")
+    } else {
+        write_check_line("  [FAIL] apiserver /version: $ver_detail (${ver_ms}ms)")
+        ok = false
+    }
+
+    // 2. Aggregated / legacy API discovery probe
+    let d0 = std.sys.Clock.now()
+    let disc_res = try fast_discover(client)
+    let d1 = std.sys.Clock.now()
+    let disc_ms = if d1 > d0 { (d1 - d0) / 1_000_000u64 } else { 0u64 }
+    match disc_res {
+        .Ok(disc) => {
+            let res_count = 0u64
+            for gi in 0u64..disc.groups.len() {
+                res_count += disc.groups[gi].resources.len()
+            }
+            write_check_line("  [OK]   discovery: ${disc.groups.len()} group(s), $res_count resource(s) (${disc_ms}ms)")
+        },
+        .Err(err) => {
+            write_check_line("  [FAIL] discovery: ${format_kube_error(err)} (${disc_ms}ms)")
+            ok = false
+        },
+    }
+
+    // 3. Optional metrics.k8s.io/v1beta1 probe
+    let m0 = std.sys.Clock.now()
+    let metrics_msg = "unavailable"
+    if (try client.build_request(http.Method.Get, "/apis/metrics.k8s.io/v1beta1/nodes", "", .None, .None)) is .Ok(mreq) {
+        if (try client.execute(mreq)) is .Ok(mresp) {
+            if mresp.status >= 200u16 && mresp.status < 300u16 {
+                let mtxt = std.text.from_utf8_slice(mresp.body.view_of()) ?? ""
+                let nodes = parse_node_metrics_json(mtxt)
+                metrics_msg = "available (${nodes.len()} node(s))"
+            } else {
+                metrics_msg = "unavailable (HTTP ${mresp.status})"
+            }
+        }
+    }
+    let m1 = std.sys.Clock.now()
+    let m_ms = if m1 > m0 { (m1 - m0) / 1_000_000u64 } else { 0u64 }
+    write_check_line("  [INFO] metrics-server: $metrics_msg (${m_ms}ms)")
+
+    if ok { 0u8 } else { 1u8 }
 }
