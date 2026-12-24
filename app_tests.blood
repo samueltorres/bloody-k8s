@@ -1720,3 +1720,55 @@ test "v0.2.0 per-context readonly_contexts policy and CLI subcommands/flags" {
     let o_comp_err = parse_cli_args(["completion"])
     assert o_comp_err.error.is_some()
 }
+
+priv fn send_wheel(mut st: AppState, kind: u8) -> tui.Action {
+    let ev = terminal.Event.Mouse { kind, button: 0u8, col: 10u32, row: 10u32, mods: 0u8 }
+    handle_event(mut st, ev, [])
+}
+
+test "mouse wheel moves the table cursor, scrolls text views and keeps toasts" {
+    let app = tui.TestApp.new<Msg>(120u16, 20u16)
+    let st = AppState.new(true, false, .None, .Some("pods"), "", 0)
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    assert st.rows.len() >= 3
+    assert st.table.selected == 0
+
+    // Table: one notch moves the selection one row, clamped at the top
+    st.set_toast(tui.kit.ToastKind.Ok, "hello")
+    assert send_wheel(mut st, terminal.MOUSE_SCROLL_DOWN) is tui.Action.Redraw
+    assert st.table.selected == 1
+    assert st.toast.is_some()
+    let _ = send_wheel(mut st, terminal.MOUSE_SCROLL_UP)
+    let _ = send_wheel(mut st, terminal.MOUSE_SCROLL_UP)
+    assert st.table.selected == 0
+
+    // Non-wheel mouse events are ignored
+    assert send_wheel(mut st, terminal.MOUSE_MOVE) is tui.Action.None
+    assert st.table.selected == 0
+
+    // Logs: a notch scrolls three lines and scrolling up pauses follow
+    let _ = send_key(mut app, mut st, 'l')
+    assert st.view_mode == ViewMode.Logs
+    let _ = app.draw { mut v => draw_app(mut st, mut v) }
+    let lines: Vec<str> = []
+    for i in 0u64..40 {
+        lines.push("line-$i INFO sample output")
+    }
+    let _ = handle_msg(mut st, Msg.Backend {
+        reply: BackendReply.LogsLoaded { pod_name: "demo/pod", lines },
+    })
+    let max_scroll = st.detail_max_scroll()
+    assert st.detail_scroll == max_scroll
+    let _ = send_wheel(mut st, terminal.MOUSE_SCROLL_UP)
+    assert !st.log_follow
+    assert st.detail_scroll == max_scroll - 3
+    let _ = send_wheel(mut st, terminal.MOUSE_SCROLL_DOWN)
+    assert st.detail_scroll == max_scroll
+
+    // Disabling mouse_scroll in config ignores wheel events
+    st.apply_config(AppConfig { mouse_scroll: false })
+    assert !st.mouse_scroll
+    assert send_wheel(mut st, terminal.MOUSE_SCROLL_UP) is tui.Action.None
+    assert st.detail_scroll == max_scroll
+    assert st.to_config().mouse_scroll == false
+}

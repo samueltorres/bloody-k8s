@@ -5,6 +5,11 @@ All notable changes to `bloody-k8s` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-24
+
+### Added
+- **Mouse wheel scrolling**: the wheel moves the table selection and picker cursors one row per notch, and scrolls YAML / Describe / Logs / Diagnostics three lines per notch (scrolling up in Logs pauses follow mode, the same as `k`). Configurable via `mouse_scroll` in `config.json` (default `true`).
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

@@ -221,6 +221,7 @@ pub struct AppState {
     pub pending_shell_cmd: Option<Vec<str>> = .None,
     pub help_filter: str = "",
     pub help_filtering: bool = false,
+    pub mouse_scroll: bool = true,
 }
 
 /// Creates a new `AppState` in either demo mode or live cluster mode.
@@ -402,6 +403,7 @@ pub fn AppState.apply_config(mut s: AppState, cfg: AppConfig) {
     s.custom_views = cfg.views.clone()
     s.view_pins = cfg.pins.clone()
     s.readonly_contexts = cfg.readonly_contexts.clone()
+    s.mouse_scroll = cfg.mouse_scroll
     if s.active_custom_view().is_some() {
         s.custom_col_titles = .None
         s.apply_initial_view_sort()
@@ -433,6 +435,7 @@ pub fn AppState.to_config(s: AppState) -> AppConfig {
         theme: s.theme_name.clone(),
         appearance: s.appearance.id(),
         read_only: s.read_only,
+        mouse_scroll: s.mouse_scroll,
         readonly_contexts: s.readonly_contexts.clone(),
         default_namespace: s.active_namespace.clone(),
         default_resource: .Some(s.active_kind.api_resource.plural.clone()),
@@ -2820,6 +2823,46 @@ priv fn step_cursor_up(cur: u64, delta: u64) -> u64 {
     if cur > delta { cur - delta } else { 0u64 }
 }
 
+/// Rows one wheel notch moves: text views scroll 3 lines, lists and pickers move the cursor 1 row.
+priv fn wheel_step(s: AppState) -> u64 {
+    if !(s.overlay is OverlayMode.None) {
+        return 1u64
+    }
+    match s.view_mode {
+        ViewMode.Yaml | ViewMode.Describe | ViewMode.Logs | ViewMode.Diagnostics => 3u64,
+        _ => 1u64,
+    }
+}
+
+/// Maps a mouse wheel notch onto the Up/Down handling of the active overlay or view, so the wheel
+/// scrolls wherever the arrow keys do. Other mouse events are ignored; a visible toast is kept.
+priv fn handle_wheel(mut s: AppState, kind: u8) -> tui.Action {
+    if !s.mouse_scroll {
+        return tui.Action.None
+    }
+    let code = if kind == terminal.MOUSE_SCROLL_UP {
+        terminal.KEY_UP
+    } else if kind == terminal.MOUSE_SCROLL_DOWN {
+        terminal.KEY_DOWN
+    } else {
+        return tui.Action.None
+    }
+    let key_ev = terminal.Event.Key { code, mods: 0u8, kind: terminal.KEY_PRESS }
+    let saved_toast = s.toast.clone()
+    let saved_expiry = s.toast_expires_ns
+    let redraw = false
+    for _ in 0..wheel_step(s) {
+        if handle_event(mut s, key_ev, []) is tui.Action.Redraw {
+            redraw = true
+        }
+    }
+    if s.toast.is_none() && saved_toast.is_some() {
+        s.toast = saved_toast
+        s.toast_expires_ns = saved_expiry
+    }
+    if redraw { tui.Action.Redraw } else { tui.Action.None }
+}
+
 /// Handles raw keyboard/terminal events that were not consumed by a widget click.
 pub fn handle_event(mut s: AppState, ev: terminal.Event, _rx: [u8]) -> tui.Action {
     // Live system/terminal light & dark mode tracking (OSC 11 & DEC mode 2031)
@@ -2829,6 +2872,9 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, _rx: [u8]) -> tui.Actio
             return tui.Action.Redraw
         }
         return tui.Action.None
+    }
+    if ev is terminal.Event.Mouse { kind, button: _, col: _, row: _, mods: _, sub_x: _, sub_y: _ } {
+        return handle_wheel(mut s, kind)
     }
     let terminal.Event.Key { code, mods, kind, key: _, us_key: _ } = ev else {
         return tui.Action.None

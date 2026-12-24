@@ -1,6 +1,6 @@
 namespace bloody_k8s
 
-pub const APP_VERSION: str = "0.2.0"
+pub const APP_VERSION: str = "0.2.1"
 
 /// Parsed CLI options for `bloody-k8s`.
 @derive(std.Eq, std.Show)
@@ -346,7 +346,7 @@ priv fn run_tui_demo(opts: CliOptions, cfg: AppConfig, cfg_path: Option<str>, sy
     let caps = terminal.caps_from_env()
     let run_cfg = tui.RunConfig {
         alt_screen: true,
-        mouse: true,
+        mouse: cfg.mouse_scroll,
         kitty: true,
         probes: true,
         tick_ms: 250u64,
@@ -453,7 +453,7 @@ priv fn run_tui_live(
     let caps = terminal.caps_from_env()
     let run_cfg = tui.RunConfig {
         alt_screen: true,
-        mouse: true,
+        mouse: cfg.mouse_scroll,
         kitty: true,
         probes: true,
         tick_ms: 500u64,

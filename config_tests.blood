@@ -81,10 +81,19 @@ test "AppConfig JSON roundtrip with readonly_contexts via MemFs and backwards-co
     let decoded = try std.json.decode<AppConfig>(encoded)
     assert decoded == .Ok(cfg.clone())
 
-    // Backwards-compatible decode when readonly_contexts is omitted
+    // Backwards-compatible decode when readonly_contexts and mouse_scroll are omitted
     let legacy_json = "{\"theme\":\"nord\",\"read_only\":true}"
     let legacy_res = try std.json.decode<AppConfig>(legacy_json)
-    assert legacy_res is .Ok(legacy) && legacy.read_only && legacy.readonly_contexts.is_empty()
+    assert legacy_res is .Ok(legacy)
+        && legacy.read_only
+        && legacy.mouse_scroll
+        && legacy.readonly_contexts.is_empty()
+
+    // Explicit mouse_scroll: false roundtrips through save/load
+    let no_mouse_cfg = AppConfig { mouse_scroll: false }
+    let no_mouse_enc = std.json.encode(no_mouse_cfg)
+    let no_mouse_dec = try std.json.decode<AppConfig>(no_mouse_enc)
+    assert no_mouse_dec is .Ok(nm) && !nm.mouse_scroll
 
     // MemFs save_config_to_path / load_config_from_path roundtrip
     provide { std.sys.MemFs } {
