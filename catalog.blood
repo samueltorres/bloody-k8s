@@ -60,16 +60,7 @@ pub fn ResourceKind.is_gitops(r: ResourceKind) -> bool {
 
 /// Lowercases ASCII letters in `s`.
 pub fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b >= 0x41 && b <= 0x5A {
-            out.push_byte(b + 32)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.to_str() ?? ""
+    std.text.ascii_lower_str(s)
 }
 
 /// Built-in Kubernetes + GitOps resource catalog, available offline and augmented by

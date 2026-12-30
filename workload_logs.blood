@@ -1,18 +1,5 @@
 namespace bloody_k8s
 
-priv fn wl_ascii_upper(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b >= 0x61u8 && b <= 0x7Au8 {
-            out.push_byte(b - 32u8)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.to_str() ?? ""
-}
-
 priv fn wl_find_byte(s: str, target: u8) -> Option<u64> {
     for i in 0u64..s.len() {
         if s.byte(i) == target {
@@ -20,17 +7,6 @@ priv fn wl_find_byte(s: str, target: u8) -> Option<u64> {
         }
     }
     .None
-}
-
-priv fn wl_spaces(n: u64) -> str {
-    if n == 0u64 {
-        return ""
-    }
-    let out = std.bytes.Bytes.with_capacity(n)
-    for _i in 0u64..n {
-        out.push_byte(0x20u8)
-    }
-    out.to_str() ?? ""
 }
 
 priv fn wl_append_containers(spec: std.json.Value, field: str, mut out: Vec<str>) {
@@ -368,7 +344,7 @@ pub fn merge_pod_log_streams(streams: Vec<(str, Vec<str>)>) -> Vec<str> {
     for s_idx in 0u64..streams.len() {
         let (_pod_name, lines) = streams[s_idx]
         let lbl = labels[s_idx]
-        let pad = wl_spaces(max_label_len - lbl.len())
+        let pad = std.text.repeat(" ", max_label_len - lbl.len())
         for l_idx in 0u64..lines.len() {
             let line = lines[l_idx]
             let formatted = "[$lbl]$pad $line"
@@ -650,7 +626,7 @@ pub fn format_json_log_line(line: str) -> str {
             if (low == "level" || low == "lvl" || low == "severity") && level_opt is .None {
                 if wl_scalar_plain(val) is .Some(s) {
                     if !s.is_empty() {
-                        level_opt = .Some("[${wl_ascii_upper(s)}]")
+                        level_opt = .Some("[${std.text.ascii_upper_str(s)}]")
                     }
                 }
             } else if (low == "ts" || low == "time" || low == "timestamp") && ts_opt is .None {

@@ -701,18 +701,18 @@ pub fn table_col_for_custom(spec: CustomColumnSpec) -> tui.kit.TableCol {
     let align = if !spec.align.is_empty() {
         let al = ascii_lower(spec.align.trim())
         if al == "center" {
-            tui.TextAlign.Center
+            ui.tokens.TextAlign.Center
         } else if al == "end" || al == "right" {
-            tui.TextAlign.End
+            ui.tokens.TextAlign.End
         } else {
-            tui.TextAlign.Start
+            ui.tokens.TextAlign.Start
         }
     } else if ctype == "number" || ctype == "quantity" || ctype == "time" {
-        tui.TextAlign.End
+        ui.tokens.TextAlign.End
     } else if ctype == "condition" {
-        tui.TextAlign.Center
+        ui.tokens.TextAlign.Center
     } else {
-        tui.TextAlign.Start
+        ui.tokens.TextAlign.Start
     }
 
     let width = if spec.width > 0 {

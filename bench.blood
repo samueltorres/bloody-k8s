@@ -115,8 +115,9 @@ pub fn run_bench(opts: CliOptions) -> u8
     // 7. UI hot-path benchmark: 1,000 synthetic pods -> filter + sort + frame paint
     bench_ui_hotpath(now_secs)
 
+    pool_state.with_mutex { mut ps => free_all_live(mut ps) }
     std.sync.Shared.release_mutex(move pool_state)
-    curl_pool_destroy(pool_h)
+    curl_pool_release(pool_h)
     0u8
 }
 

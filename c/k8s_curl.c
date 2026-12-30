@@ -1,14 +1,13 @@
 #include <curl/curl.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
-#include <unistd.h>
-#include <sys/stat.h>
+
+#if !defined(CURL_AT_LEAST_VERSION) || !CURL_AT_LEAST_VERSION(7, 77, 0)
+#error "bloody-k8s requires libcurl >= 7.77 with CURLOPT_*_BLOB support for in-memory mTLS"
+#endif
 
 #define BK8S_MAX_HANDLES 16
 #define BK8S_MAX_RESP_BYTES (128ULL * 1024ULL * 1024ULL)
@@ -36,13 +35,6 @@ typedef struct {
     uint8_t *key_pem;
     size_t key_len;
     int32_t insecure;
-
-    /* Fallback temp paths only used if libcurl lacks *_BLOB support */
-    char tmp_dir[128];
-    char ca_path[160];
-    char cert_path[160];
-    char key_path[160];
-    atomic_int use_files;
 } bk8s_pool_t;
 
 void bk8s_pool_retain(uint64_t pool_handle);
@@ -60,64 +52,6 @@ static uint8_t *bk8s_dup_bytes(const uint8_t *src, size_t len) {
     memcpy(dst, src, len);
     dst[len] = 0;
     return dst;
-}
-
-static int bk8s_write_file_0600(const char *path, const uint8_t *data, size_t len) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (fd < 0) return -1;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(fd, data + off, len - off);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            unlink(path);
-            return -1;
-        }
-        if (w == 0) {
-            close(fd);
-            unlink(path);
-            return -1;
-        }
-        off += (size_t)w;
-    }
-    if (close(fd) != 0) {
-        unlink(path);
-        return -1;
-    }
-    return 0;
-}
-
-static int bk8s_ensure_fallback_files(bk8s_pool_t *p) {
-    if (atomic_load_explicit(&p->use_files, memory_order_acquire)) return 0;
-    strcpy(p->tmp_dir, "/tmp/bk8s-tls-XXXXXX");
-    if (!mkdtemp(p->tmp_dir)) {
-        p->tmp_dir[0] = 0;
-        return -1;
-    }
-    int ok = 1;
-    if (p->ca_pem && p->ca_len > 0) {
-        snprintf(p->ca_path, sizeof(p->ca_path), "%s/ca.crt", p->tmp_dir);
-        if (bk8s_write_file_0600(p->ca_path, p->ca_pem, p->ca_len) != 0) ok = 0;
-    }
-    if (ok && p->cert_pem && p->cert_len > 0) {
-        snprintf(p->cert_path, sizeof(p->cert_path), "%s/client.crt", p->tmp_dir);
-        if (bk8s_write_file_0600(p->cert_path, p->cert_pem, p->cert_len) != 0) ok = 0;
-    }
-    if (ok && p->key_pem && p->key_len > 0) {
-        snprintf(p->key_path, sizeof(p->key_path), "%s/client.key", p->tmp_dir);
-        if (bk8s_write_file_0600(p->key_path, p->key_pem, p->key_len) != 0) ok = 0;
-    }
-    if (!ok) {
-        if (p->ca_path[0]) { unlink(p->ca_path); p->ca_path[0] = 0; }
-        if (p->cert_path[0]) { unlink(p->cert_path); p->cert_path[0] = 0; }
-        if (p->key_path[0]) { unlink(p->key_path); p->key_path[0] = 0; }
-        rmdir(p->tmp_dir);
-        p->tmp_dir[0] = 0;
-        return -1;
-    }
-    atomic_store_explicit(&p->use_files, 1, memory_order_release);
-    return 0;
 }
 
 static void bk8s_share_lock(CURL *handle, curl_lock_data data, curl_lock_access access, void *userptr) {
@@ -139,7 +73,7 @@ static int bk8s_configure_tls(bk8s_pool_t *p, CURL *c) {
     curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 131072L);
-#ifdef CURLOPT_PROTOCOLS_STR
+#if CURL_AT_LEAST_VERSION(7, 85, 0)
     curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
 #else
     curl_easy_setopt(c, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
@@ -156,55 +90,52 @@ static int bk8s_configure_tls(bk8s_pool_t *p, CURL *c) {
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
     }
 
-    int blob_failed = atomic_load_explicit(&p->use_files, memory_order_acquire);
-
-#ifdef CURLOPT_CAINFO_BLOB
-    if (!blob_failed && !p->insecure && p->ca_pem && p->ca_len > 0) {
+    if (!p->insecure && p->ca_pem && p->ca_len > 0) {
         struct curl_blob b = { p->ca_pem, p->ca_len, CURL_BLOB_COPY };
-        CURLcode rc = curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &b);
-        if (rc != CURLE_OK) blob_failed = 1;
+        if (curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &b) != CURLE_OK) return -1;
     }
-#else
-    if (!p->insecure && p->ca_pem && p->ca_len > 0) blob_failed = 1;
-#endif
-
-#ifdef CURLOPT_SSLCERT_BLOB
-    if (!blob_failed && p->cert_pem && p->cert_len > 0) {
+    if (p->cert_pem && p->cert_len > 0) {
         struct curl_blob b = { p->cert_pem, p->cert_len, CURL_BLOB_COPY };
-        CURLcode rc = curl_easy_setopt(c, CURLOPT_SSLCERT_BLOB, &b);
-        if (rc != CURLE_OK) blob_failed = 1;
+        if (curl_easy_setopt(c, CURLOPT_SSLCERT_BLOB, &b) != CURLE_OK) return -1;
     }
-#else
-    if (p->cert_pem && p->cert_len > 0) blob_failed = 1;
-#endif
-
-#ifdef CURLOPT_SSLKEY_BLOB
-    if (!blob_failed && p->key_pem && p->key_len > 0) {
+    if (p->key_pem && p->key_len > 0) {
         struct curl_blob b = { p->key_pem, p->key_len, CURL_BLOB_COPY };
-        CURLcode rc = curl_easy_setopt(c, CURLOPT_SSLKEY_BLOB, &b);
-        if (rc != CURLE_OK) blob_failed = 1;
+        if (curl_easy_setopt(c, CURLOPT_SSLKEY_BLOB, &b) != CURLE_OK) return -1;
     }
-#else
-    if (p->key_pem && p->key_len > 0) blob_failed = 1;
-#endif
+    return 0;
+}
 
-    if (blob_failed) {
-        pthread_mutex_lock(&p->mu);
-        int fb_rc = bk8s_ensure_fallback_files(p);
-        pthread_mutex_unlock(&p->mu);
-        if (fb_rc != 0) {
-            return -1;
-        }
-        if (!p->insecure && p->ca_path[0]) {
-            curl_easy_setopt(c, CURLOPT_CAINFO, p->ca_path);
-        }
-        if (p->cert_path[0]) {
-            curl_easy_setopt(c, CURLOPT_SSLCERT, p->cert_path);
-        }
-        if (p->key_path[0]) {
-            curl_easy_setopt(c, CURLOPT_SSLKEY, p->key_path);
+static int bk8s_parse_headers(
+    const uint8_t *headers_nul,
+    size_t headers_len,
+    struct curl_slist **out_hdrs
+) {
+    struct curl_slist *hdrs = NULL;
+    if (headers_nul && headers_len > 0) {
+        size_t pos = 0;
+        while (pos < headers_len) {
+            const char *h = (const char *)(headers_nul + pos);
+            size_t hlen = strnlen(h, headers_len - pos);
+            if (hlen > 0) {
+                char *hz = (char *)malloc(hlen + 1);
+                if (!hz) {
+                    if (hdrs) curl_slist_free_all(hdrs);
+                    return -1;
+                }
+                memcpy(hz, h, hlen);
+                hz[hlen] = 0;
+                struct curl_slist *next = curl_slist_append(hdrs, hz);
+                free(hz);
+                if (!next) {
+                    if (hdrs) curl_slist_free_all(hdrs);
+                    return -1;
+                }
+                hdrs = next;
+            }
+            pos += hlen + 1;
         }
     }
+    *out_hdrs = hdrs;
     return 0;
 }
 
@@ -243,7 +174,6 @@ uint64_t bk8s_pool_new(
     bk8s_pool_t *p = (bk8s_pool_t *)calloc(1, sizeof(bk8s_pool_t));
     if (!p) return 0;
     atomic_init(&p->refcount, 1);
-    atomic_init(&p->use_files, 0);
     pthread_mutex_init(&p->mu, NULL);
     pthread_mutex_init(&p->share_mu, NULL);
     pthread_mutex_init(&p->multi_mu, NULL);
@@ -312,12 +242,6 @@ void bk8s_pool_release(uint64_t pool_handle) {
     pthread_mutex_destroy(&p->share_mu);
     pthread_mutex_destroy(&p->mu);
 
-    if (atomic_load_explicit(&p->use_files, memory_order_acquire)) {
-        if (p->ca_path[0]) unlink(p->ca_path);
-        if (p->cert_path[0]) unlink(p->cert_path);
-        if (p->key_path[0]) unlink(p->key_path);
-        if (p->tmp_dir[0]) rmdir(p->tmp_dir);
-    }
     if (p->key_pem && p->key_len > 0) {
         volatile uint8_t *vp = p->key_pem;
         for (size_t i = 0; i < p->key_len; i++) vp[i] = 0;
@@ -326,10 +250,6 @@ void bk8s_pool_release(uint64_t pool_handle) {
     free(p->cert_pem);
     free(p->key_pem);
     free(p);
-}
-
-void bk8s_pool_free(uint64_t pool_handle) {
-    bk8s_pool_release(pool_handle);
 }
 
 static CURL *bk8s_checkout_handle(bk8s_pool_t *p) {
@@ -341,7 +261,10 @@ static CURL *bk8s_checkout_handle(bk8s_pool_t *p) {
     pthread_mutex_unlock(&p->mu);
     if (!c) {
         c = curl_easy_init();
-        if (c) bk8s_configure_tls(p, c);
+        if (c && bk8s_configure_tls(p, c) != 0) {
+            curl_easy_cleanup(c);
+            return NULL;
+        }
     }
     return c;
 }
@@ -422,43 +345,15 @@ uint64_t bk8s_pool_request(
     url_z[url_len] = 0;
 
     struct curl_slist *hdrs = NULL;
-    if (headers_nul && headers_len > 0) {
-        size_t pos = 0;
-        while (pos < headers_len) {
-            const char *h = (const char *)(headers_nul + pos);
-            size_t hlen = strnlen(h, headers_len - pos);
-            if (hlen > 0) {
-                char *hz = (char *)malloc(hlen + 1);
-                if (!hz) {
-                    if (hdrs) curl_slist_free_all(hdrs);
-                    free(url_z);
-                    bk8s_return_handle(p, c);
-                    const char *msg = "header allocation failed";
-                    bk8s_write_cb((char *)msg, 1, strlen(msg), buf);
-                    if (out_status) *out_status = 0;
-                    if (out_len) *out_len = (uint64_t)buf->len;
-                    if (out_ok) *out_ok = 0;
-                    return (uint64_t)(uintptr_t)buf;
-                }
-                memcpy(hz, h, hlen);
-                hz[hlen] = 0;
-                struct curl_slist *next = curl_slist_append(hdrs, hz);
-                free(hz);
-                if (!next) {
-                    if (hdrs) curl_slist_free_all(hdrs);
-                    free(url_z);
-                    bk8s_return_handle(p, c);
-                    const char *msg = "curl_slist_append failed";
-                    bk8s_write_cb((char *)msg, 1, strlen(msg), buf);
-                    if (out_status) *out_status = 0;
-                    if (out_len) *out_len = (uint64_t)buf->len;
-                    if (out_ok) *out_ok = 0;
-                    return (uint64_t)(uintptr_t)buf;
-                }
-                hdrs = next;
-            }
-            pos += hlen + 1;
-        }
+    if (bk8s_parse_headers(headers_nul, headers_len, &hdrs) != 0) {
+        free(url_z);
+        bk8s_return_handle(p, c);
+        const char *msg = "header allocation failed";
+        bk8s_write_cb((char *)msg, 1, strlen(msg), buf);
+        if (out_status) *out_status = 0;
+        if (out_len) *out_len = (uint64_t)buf->len;
+        if (out_ok) *out_ok = 0;
+        return (uint64_t)(uintptr_t)buf;
     }
 
     char errbuf[CURL_ERROR_SIZE];
@@ -557,29 +452,8 @@ void bk8s_pool_multi_get(
     }
 
     struct curl_slist *hdrs = NULL;
-    if (headers_nul && headers_len > 0) {
-        size_t pos = 0;
-        while (pos < headers_len) {
-            const char *h = (const char *)(headers_nul + pos);
-            size_t hlen = strnlen(h, headers_len - pos);
-            if (hlen > 0) {
-                char *hz = (char *)malloc(hlen + 1);
-                if (!hz) {
-                    if (hdrs) curl_slist_free_all(hdrs);
-                    return;
-                }
-                memcpy(hz, h, hlen);
-                hz[hlen] = 0;
-                struct curl_slist *next = curl_slist_append(hdrs, hz);
-                free(hz);
-                if (!next) {
-                    if (hdrs) curl_slist_free_all(hdrs);
-                    return;
-                }
-                hdrs = next;
-            }
-            pos += hlen + 1;
-        }
+    if (bk8s_parse_headers(headers_nul, headers_len, &hdrs) != 0) {
+        return;
     }
 
     CURL *easies[64];
@@ -609,7 +483,13 @@ void bk8s_pool_multi_get(
         if (!url_zs[i] || !bufs[i]) continue;
         CURL *c = curl_easy_init();
         if (!c) continue;
-        bk8s_configure_tls(p, c);
+        if (bk8s_configure_tls(p, c) != 0) {
+            curl_easy_cleanup(c);
+            const char *em = "libcurl TLS blob configuration failed";
+            bk8s_write_cb((char *)em, 1, strlen(em), bufs[i]);
+            out_lens[i] = (uint64_t)bufs[i]->len;
+            continue;
+        }
         curl_easy_setopt(c, CURLOPT_PIPEWAIT, 1L);
         curl_easy_setopt(c, CURLOPT_URL, url_zs[i]);
         curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);

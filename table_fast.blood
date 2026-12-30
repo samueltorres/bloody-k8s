@@ -152,30 +152,30 @@ pub fn table_cols_from_titles(titles: Vec<str>) -> Vec<tui.kit.TableCol> {
     for i in 0u64..titles.len() {
         let t = titles[i]
         let tl = ascii_lower(t)
-        let (w, align): (tui.Sizing, tui.TextAlign) = if tl == "namespace" {
-            (tui.Sizing.fixed(15), tui.TextAlign.Start)
+        let (w, align): (tui.Sizing, ui.tokens.TextAlign) = if tl == "namespace" {
+            (tui.Sizing.fixed(15), ui.tokens.TextAlign.Start)
         } else if tl == "name" {
-            (tui.Sizing.Fill, tui.TextAlign.Start)
+            (tui.Sizing.Fill, ui.tokens.TextAlign.Start)
         } else if tl == "ready" {
-            (tui.Sizing.fixed(8), tui.TextAlign.Center)
+            (tui.Sizing.fixed(8), ui.tokens.TextAlign.Center)
         } else if tl == "status" {
-            (tui.Sizing.fixed(18), tui.TextAlign.Start)
+            (tui.Sizing.fixed(18), ui.tokens.TextAlign.Start)
         } else if tl == "restarts" {
-            (tui.Sizing.fixed(12), tui.TextAlign.End)
+            (tui.Sizing.fixed(12), ui.tokens.TextAlign.End)
         } else if tl == "age" {
-            (tui.Sizing.fixed(8), tui.TextAlign.Start)
+            (tui.Sizing.fixed(8), ui.tokens.TextAlign.Start)
         } else if tl == "ip" || tl == "cluster-ip" || tl == "external-ip" {
-            (tui.Sizing.fixed(15), tui.TextAlign.Start)
+            (tui.Sizing.fixed(15), ui.tokens.TextAlign.Start)
         } else if tl == "node" {
-            (tui.Sizing.fixed(16), tui.TextAlign.Start)
+            (tui.Sizing.fixed(16), ui.tokens.TextAlign.Start)
         } else if tl == "type" {
-            (tui.Sizing.fixed(22), tui.TextAlign.Start)
+            (tui.Sizing.fixed(22), ui.tokens.TextAlign.Start)
         } else if tl == "data" || tl == "up-to-date" || tl == "available" {
-            (tui.Sizing.fixed(10), tui.TextAlign.End)
+            (tui.Sizing.fixed(10), ui.tokens.TextAlign.End)
         } else if tl == "message" {
-            (tui.Sizing.Fill, tui.TextAlign.Start)
+            (tui.Sizing.Fill, ui.tokens.TextAlign.Start)
         } else {
-            (tui.Sizing.fixed(14), tui.TextAlign.Start)
+            (tui.Sizing.fixed(14), ui.tokens.TextAlign.Start)
         }
         cols.push(tui.kit.TableCol {
             title: t.clone(),
@@ -245,7 +245,7 @@ pub fn parse_table_fast_cursor(
                 let want = defs[i].priority == 0i64 || dl == "ip" || dl == "node"
                 if want && keep_indices.len() < 8u64 {
                     keep_indices.push(i)
-                    let upper = ascii_upper(defs[i].name)
+                    let upper = std.text.ascii_upper_str(defs[i].name)
                     col_titles.push(upper)
                     col_titles_lower.push(dl)
                 }
@@ -378,17 +378,4 @@ pub fn parse_table_fast_cursor(
         return .None
     }
     .Some(FastTableResult { col_titles, rows, objects })
-}
-
-priv fn ascii_upper(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b >= 0x61 && b <= 0x7A {
-            out.push_byte(b - 32)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.to_str() ?? ""
 }

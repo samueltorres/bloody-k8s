@@ -329,10 +329,10 @@ test "Aggregated Discovery parsing, instant resource cache, and disk snapshot sa
 
 test "Charm palette adapts across color depths and Relations hotkey (R) discovers and jumps to linked resources" {
     // Charm theme adapts cleanly across all ColorDepths
-    let tc = build_palette(terminal.ColorDepth.Truecolor, "charm", false, Map.new())
-    let c256 = build_palette(terminal.ColorDepth.C256, "charm", false, Map.new())
-    let c16 = build_palette(terminal.ColorDepth.C16, "charm", false, Map.new())
-    let mono = build_palette(terminal.ColorDepth.Mono, "charm", false, Map.new())
+    let tc = build_palette(std.sys.ColorDepth.Truecolor, "charm", false, Map.new())
+    let c256 = build_palette(std.sys.ColorDepth.C256, "charm", false, Map.new())
+    let c16 = build_palette(std.sys.ColorDepth.C16, "charm", false, Map.new())
+    let mono = build_palette(std.sys.ColorDepth.Mono, "charm", false, Map.new())
     assert tc.brand_bg != mono.brand_bg
     assert c256.pink != mono.pink
     assert c16.mint != mono.mint
@@ -387,17 +387,17 @@ test "theme system presets, hex overrides, config round-trip, and live ThemePick
 
     let overrides: Map<str, str> = Map.new()
     overrides.insert("sunken", "#050508")
-    let custom = build_palette(terminal.ColorDepth.Truecolor, "catppuccin", false, overrides)
-    assert custom.subtle_bg == tui.Color.hex(0x050508)
-    let nord = build_palette(terminal.ColorDepth.Truecolor, "nord", false, Map.new())
+    let custom = build_palette(std.sys.ColorDepth.Truecolor, "catppuccin", false, overrides)
+    assert custom.subtle_bg == ui.tokens.PackedColor.hex(0x050508)
+    let nord = build_palette(std.sys.ColorDepth.Truecolor, "nord", false, Map.new())
     assert nord.brand_bg != custom.brand_bg
 
     // Light & Dark paired palettes + system COLORFGBG detection
-    let latte = build_palette(terminal.ColorDepth.Truecolor, "catppuccin", true, Map.new())
+    let latte = build_palette(std.sys.ColorDepth.Truecolor, "catppuccin", true, Map.new())
     assert latte.theme.mode is ui.tokens.Theme.Light
-    assert latte.theme.base == tui.Color.hex(0xEFF1F5)
-    assert latte.theme.text.foreground == tui.Color.hex(0x4C4F69)
-    let charm_light = build_palette(terminal.ColorDepth.Truecolor, "charm", true, Map.new())
+    assert latte.theme.base == ui.tokens.PackedColor.hex(0xEFF1F5)
+    assert latte.theme.text.foreground == ui.tokens.PackedColor.hex(0x4C4F69)
+    let charm_light = build_palette(std.sys.ColorDepth.Truecolor, "charm", true, Map.new())
     assert charm_light.theme.mode is ui.tokens.Theme.Light
     assert parse_colorfgbg_is_light("0;15") == .Some(true)
     assert parse_colorfgbg_is_light("15;0") == .Some(false)

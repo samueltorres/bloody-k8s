@@ -697,7 +697,7 @@ pub fn main() -> u8 {
                     }
                     pool_state.with_mutex { mut ps => free_all_live(mut ps) }
                     std.sync.Shared.release_mutex(move pool_state)
-                    curl_pool_destroy(pool_h)
+                    curl_pool_release(pool_h)
                     return code
                 },
                 .Err(err_msg) => {

@@ -607,10 +607,10 @@ pub fn AppState.sync_cached_cols(mut s: AppState) {
                 if tl == "mem" { has_mem = true }
             }
             if !has_cpu {
-                cols.push(tui.kit.TableCol { title: "CPU", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+                cols.push(tui.kit.TableCol { title: "CPU", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
             }
             if !has_mem {
-                cols.push(tui.kit.TableCol { title: "MEM", width: tui.Sizing.fixed(8), align: tui.TextAlign.End })
+                cols.push(tui.kit.TableCol { title: "MEM", width: tui.Sizing.fixed(8), align: ui.tokens.TextAlign.End })
             }
         }
         s.cached_cols = cols

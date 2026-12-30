@@ -107,76 +107,33 @@ pub fn format_age(ts: Option<str>, now_secs: i64) -> str {
     }
 }
 
-priv fn parse_2_digits(s: str, at: u64) -> Option<i64> {
-    if at + 2 > s.len() { return .None }
-    let a = s.byte(at)
-    let b = s.byte(at + 1)
-    if a < 0x30 || a > 0x39 || b < 0x30 || b > 0x39 { return .None }
-    .Some(((a - 0x30).to_i64() * 10) + (b - 0x30).to_i64())
-}
-
-priv fn parse_4_digits(s: str, at: u64) -> Option<i64> {
-    let hi = parse_2_digits(s, at)?
-    let lo = parse_2_digits(s, at + 2)?
-    .Some(hi * 100 + lo)
-}
-
 /// RFC3339 parser (`YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)`) returning Unix epoch seconds.
 pub fn parse_rfc3339_secs(s: str) -> Option<i64> {
-    if s.len() < 19 { return .None }
-    if s.byte(4) != 0x2Du8 || s.byte(7) != 0x2Du8 { return .None }
-    let sep = s.byte(10)
-    if sep != 0x54u8 && sep != 0x74u8 && sep != 0x20u8 { return .None }
-    if s.byte(13) != 0x3Au8 || s.byte(16) != 0x3Au8 { return .None }
-
-    let year = parse_4_digits(s, 0)?
-    let month = parse_2_digits(s, 5)?
-    let day = parse_2_digits(s, 8)?
-    let hour = parse_2_digits(s, 11)?
-    let min = parse_2_digits(s, 14)?
-    let sec = parse_2_digits(s, 17)?
-    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
-    if hour > 23 || min > 59 || sec > 60 { return .None }
-
-    // Skip optional fractional seconds `.123456`
-    let pos = 19u64
-    if pos < s.len() && s.byte(pos) == 0x2Eu8 {
-        pos += 1
-        let frac_start = pos
-        while pos < s.len() && s.byte(pos) >= 0x30u8 && s.byte(pos) <= 0x39u8 {
-            pos += 1
-        }
-        if pos == frac_start { return .None }
+    let ts_opt: Option<std.time.Timestamp> = match (try std.time.parse_rfc3339(s)) {
+        .Ok(ts) => .Some(ts),
+        .Err(_) => {
+            if s.len() >= 19u64 {
+                let last = s.byte(s.len() - 1u64)
+                if last >= 0x30u8 && last <= 0x39u8 {
+                    match (try std.time.parse_rfc3339("${s}Z")) {
+                        .Ok(ts) => .Some(ts),
+                        .Err(_) => .None,
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
     }
-
-    // Parse optional trailing timezone (`Z`, `z`, `+HH:MM`, `-HH:MM`)
-    let tz_offset_secs = 0i64
-    if pos < s.len() {
-        let tb = s.byte(pos)
-        if tb == 0x5Au8 || tb == 0x7Au8 {
-            if pos + 1 != s.len() { return .None }
-        } else if tb == 0x2Bu8 || tb == 0x2Du8 {
-            if pos + 6 != s.len() { return .None }
-            if s.byte(pos + 3) != 0x3Au8 { return .None }
-            let tz_h = parse_2_digits(s, pos + 1)?
-            let tz_m = parse_2_digits(s, pos + 4)?
-            if tz_h > 23 || tz_m > 59 { return .None }
-            let mag = tz_h * 3600 + tz_m * 60
-            tz_offset_secs = if tb == 0x2Bu8 { mag } else { -mag }
-        } else {
-            return .None
-        }
+    let .Some(ts) = ts_opt else { return .None }
+    let secs = if ts.ns >= 0i64 {
+        ts.ns / 1_000_000_000i64
+    } else {
+        (ts.ns - 999_999_999i64) / 1_000_000_000i64
     }
-
-    // Howard Hinnant civil-from-days inverse
-    let y = if month <= 2 { year - 1 } else { year }
-    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
-    let yoe = y - era * 400
-    let m_adj = if month > 2 { month - 3 } else { month + 9 }
-    let doy = (153 * m_adj + 2) / 5 + day - 1
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-    let days = era * 146097 + doe - 719468
-    .Some(days * 86400 + hour * 3600 + min * 60 + sec - tz_offset_secs)
+    .Some(secs)
 }
 
 /// Classifies a Kubernetes status string into a semantic `CellTone`.
@@ -335,112 +292,112 @@ pub fn columns_for_kind(kind: ResourceKind, all_namespaces: bool) -> Vec<tui.kit
     let g = kind.api_resource.group
     if g.is_empty() && k == "Pod" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
-        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(5), align: tui.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(5), align: ui.tokens.TextAlign.Center })
         cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(16) })
-        cols.push(tui.kit.TableCol { title: "RESTARTS", width: tui.Sizing.fixed(8), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "RESTARTS", width: tui.Sizing.fixed(8), align: ui.tokens.TextAlign.End })
         cols.push(tui.kit.TableCol { title: "IP", width: tui.Sizing.fixed(10) })
         cols.push(tui.kit.TableCol { title: "NODE", width: tui.Sizing.fixed(12) })
-        cols.push(tui.kit.TableCol { title: "CPU", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
-        cols.push(tui.kit.TableCol { title: "MEM", width: tui.Sizing.fixed(8), align: tui.TextAlign.End })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(5), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "CPU", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "MEM", width: tui.Sizing.fixed(8), align: ui.tokens.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(5), align: ui.tokens.TextAlign.End })
     } else if g == "apps" && k == "Deployment" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
-        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(9), align: tui.TextAlign.Center })
-        cols.push(tui.kit.TableCol { title: "UP-TO-DATE", width: tui.Sizing.fixed(10), align: tui.TextAlign.End })
-        cols.push(tui.kit.TableCol { title: "AVAILABLE", width: tui.Sizing.fixed(10), align: tui.TextAlign.End })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(9), align: ui.tokens.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "UP-TO-DATE", width: tui.Sizing.fixed(10), align: ui.tokens.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AVAILABLE", width: tui.Sizing.fixed(10), align: ui.tokens.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if g == "apps" && (k == "StatefulSet" || k == "DaemonSet" || k == "ReplicaSet") {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
-        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(10), align: tui.TextAlign.Center })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(10), align: ui.tokens.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if g == "batch" && k == "Job" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
-        cols.push(tui.kit.TableCol { title: "COMPLETIONS", width: tui.Sizing.fixed(11), align: tui.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "COMPLETIONS", width: tui.Sizing.fixed(11), align: ui.tokens.TextAlign.Center })
         cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(12) })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if g == "batch" && k == "CronJob" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
         cols.push(tui.kit.TableCol { title: "SCHEDULE", width: tui.Sizing.fixed(16) })
-        cols.push(tui.kit.TableCol { title: "SUSPEND", width: tui.Sizing.fixed(9), align: tui.TextAlign.Center })
-        cols.push(tui.kit.TableCol { title: "ACTIVE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "SUSPEND", width: tui.Sizing.fixed(9), align: ui.tokens.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "ACTIVE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if g.is_empty() && k == "Service" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
         cols.push(tui.kit.TableCol { title: "TYPE", width: tui.Sizing.fixed(14) })
         cols.push(tui.kit.TableCol { title: "CLUSTER-IP", width: tui.Sizing.fixed(16) })
         cols.push(tui.kit.TableCol { title: "PORTS", width: tui.Sizing.fixed(18) })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if g == "networking.k8s.io" && k == "Ingress" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
         cols.push(tui.kit.TableCol { title: "CLASS", width: tui.Sizing.fixed(14) })
         cols.push(tui.kit.TableCol { title: "HOSTS", width: tui.Sizing.fixed(26) })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if g.is_empty() && k == "PersistentVolumeClaim" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
         cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(12) })
         cols.push(tui.kit.TableCol { title: "VOLUME", width: tui.Sizing.fixed(22) })
-        cols.push(tui.kit.TableCol { title: "CAPACITY", width: tui.Sizing.fixed(10), align: tui.TextAlign.End })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "CAPACITY", width: tui.Sizing.fixed(10), align: ui.tokens.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if g.is_empty() && k == "Node" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
         cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(12) })
         cols.push(tui.kit.TableCol { title: "ROLES", width: tui.Sizing.fixed(16) })
         cols.push(tui.kit.TableCol { title: "VERSION", width: tui.Sizing.fixed(12) })
-        cols.push(tui.kit.TableCol { title: "CPU", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
-        cols.push(tui.kit.TableCol { title: "MEM", width: tui.Sizing.fixed(8), align: tui.TextAlign.End })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "CPU", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "MEM", width: tui.Sizing.fixed(8), align: ui.tokens.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if g.is_empty() && k == "Namespace" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
         cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(12) })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if g.is_empty() && k == "Event" {
         cols.push(tui.kit.TableCol { title: "TYPE", width: tui.Sizing.fixed(9) })
         cols.push(tui.kit.TableCol { title: "REASON", width: tui.Sizing.fixed(18) })
         cols.push(tui.kit.TableCol { title: "OBJECT", width: tui.Sizing.fixed(22) })
         cols.push(tui.kit.TableCol { title: "MESSAGE", width: tui.Sizing.Fill })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if g.is_empty() && k == "ConfigMap" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
-        cols.push(tui.kit.TableCol { title: "DATA", width: tui.Sizing.fixed(8), align: tui.TextAlign.End })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "DATA", width: tui.Sizing.fixed(8), align: ui.tokens.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if g.is_empty() && k == "Secret" {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
         cols.push(tui.kit.TableCol { title: "TYPE", width: tui.Sizing.fixed(26) })
-        cols.push(tui.kit.TableCol { title: "DATA", width: tui.Sizing.fixed(6), align: tui.TextAlign.End })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "DATA", width: tui.Sizing.fixed(6), align: ui.tokens.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if kind.is_helm() {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.fixed(24) })
-        cols.push(tui.kit.TableCol { title: "REV", width: tui.Sizing.fixed(5), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "REV", width: tui.Sizing.fixed(5), align: ui.tokens.TextAlign.End })
         cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(14) })
         cols.push(tui.kit.TableCol { title: "CHART / APP", width: tui.Sizing.Fill })
-        cols.push(tui.kit.TableCol { title: "HISTORY", width: tui.Sizing.fixed(8), align: tui.TextAlign.End })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "HISTORY", width: tui.Sizing.fixed(8), align: ui.tokens.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if kind.is_flux_source() {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.fixed(22) })
         cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(10) })
         cols.push(tui.kit.TableCol { title: "REVISION", width: tui.Sizing.fixed(16) })
         cols.push(tui.kit.TableCol { title: "URL / REF", width: tui.Sizing.Fill })
-        cols.push(tui.kit.TableCol { title: "SUSPENDED", width: tui.Sizing.fixed(10), align: tui.TextAlign.Center })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "SUSPENDED", width: tui.Sizing.fixed(10), align: ui.tokens.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if kind.is_flux() {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.fixed(22) })
         cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(12) })
         cols.push(tui.kit.TableCol { title: "REVISION", width: tui.Sizing.fixed(16) })
         cols.push(tui.kit.TableCol { title: "SOURCE", width: tui.Sizing.fixed(20) })
-        cols.push(tui.kit.TableCol { title: "SUSPENDED", width: tui.Sizing.fixed(10), align: tui.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "SUSPENDED", width: tui.Sizing.fixed(10), align: ui.tokens.TextAlign.Center })
         cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.Fill })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else if kind.is_gitops() {
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.fixed(24) })
         cols.push(tui.kit.TableCol { title: "READY", width: tui.Sizing.fixed(10) })
-        cols.push(tui.kit.TableCol { title: "SUSPENDED", width: tui.Sizing.fixed(10), align: tui.TextAlign.Center })
+        cols.push(tui.kit.TableCol { title: "SUSPENDED", width: tui.Sizing.fixed(10), align: ui.tokens.TextAlign.Center })
         cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.Fill })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     } else {
         // Generic CRD / fallback pipeline (sofka's single generic object pipeline!)
         cols.push(tui.kit.TableCol { title: "NAME", width: tui.Sizing.Fill })
         cols.push(tui.kit.TableCol { title: "STATUS", width: tui.Sizing.fixed(18) })
-        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: tui.TextAlign.End })
+        cols.push(tui.kit.TableCol { title: "AGE", width: tui.Sizing.fixed(7), align: ui.tokens.TextAlign.End })
     }
     cols
 }

@@ -1112,7 +1112,7 @@ pub fn helm_releases_from_secrets(secrets: Vec<kube.DynamicObject>) -> Vec<kube.
         }
         let (latest_rev, latest_sec) = revs[0]
         let ns = (latest_sec.metadata.r#namespace ?? "default").clone()
-        let rel_name = latest_sec.metadata.labels.get_cloned("name") ?? (latest_sec.metadata.name ?? key)
+        let rel_name = latest_sec.metadata.labels.get_cloned("name") ?? (latest_sec.metadata.name ?? key).clone()
         let status_str = latest_sec.metadata.labels.get_cloned("status") ?? "unknown"
         let modified_at = latest_sec.metadata.labels.get_cloned("modifiedAt") ?? ""
 
@@ -1200,7 +1200,7 @@ priv fn handle_session_mutation(
                         s.curl_pool = next_pool
                         op
                     }
-                    curl_pool_destroy(old_pool)
+                    curl_pool_release(old_pool)
                     .Some(BackendReply.ContextSwitched { context_name: next_ctx.clone() })
                 },
                 .Err(err) => .Some(BackendReply.Error { message: format_kube_error(err) }),
@@ -1336,7 +1336,7 @@ pub fn run_live_worker(
 
     let final_pool = session.with_mutex { mut s => s.curl_pool }
     std.sync.Shared.release_mutex(move session)
-    curl_pool_destroy(final_pool)
+    curl_pool_release(final_pool)
 }
 
 priv fn write_check_line(line: str) needs { std.sys.Stdio } {

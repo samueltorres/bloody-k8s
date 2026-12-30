@@ -1,6 +1,6 @@
 namespace bloody_k8s
 
-priv fn tone_color(th: tui.Theme, tone: CellTone) -> (tui.Color, u16) {
+priv fn tone_color(th: tui.Theme, tone: CellTone) -> (ui.tokens.PackedColor, u16) {
     match tone {
         CellTone.Normal => (th.text.foreground, th.text.attributes),
         CellTone.Quiet => (th.quiet.foreground, th.quiet.attributes),
@@ -365,7 +365,8 @@ pub fn draw_app(mut s: AppState, mut v: tui.View<Msg>) {
     s.viewport_rows = if vh > reserve + 2 { vh - reserve } else { 4 }
     s.table.clamp(s.rows.len(), s.viewport_rows)
 
-    v.with_theme(pal.theme) { v =>
+    let root_theme = pal.theme.clone()
+    v.with_theme(root_theme) { v =>
         let th = pal.theme
         v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
             // 1. Glamorous Charm top header bar
@@ -502,7 +503,7 @@ priv fn sanitize_line_if_needed(line: str) -> str {
     buf.to_str() ?? std.text.from_utf8_lossy(buf.view_of())
 }
 
-priv fn detail_line_fg(th: tui.Theme, pal: CharmPalette, line: str) -> tui.Color {
+priv fn detail_line_fg(th: tui.Theme, pal: CharmPalette, line: str) -> ui.tokens.PackedColor {
     if line.contains("ERROR") || line.contains("fatal") || line.contains("OOMKilled") || line.contains("PANIC") {
         pal.coral
     } else if line.contains("WARN") || line.contains("[Warning]") {
@@ -516,8 +517,8 @@ priv fn detail_line_fg(th: tui.Theme, pal: CharmPalette, line: str) -> tui.Color
 
 priv fn draw_detail_line(
     line: str,
-    fg: tui.Color,
-    row_bg: tui.Color,
+    fg: ui.tokens.PackedColor,
+    row_bg: ui.tokens.PackedColor,
     query: str,
     case_sensitive: bool,
     pal: CharmPalette,

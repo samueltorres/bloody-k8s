@@ -63,18 +63,18 @@ pub struct ThemeInfo {
 /// Extended Charm / Lip Gloss palette tokens for glamorous Bubble Tea-inspired styling.
 pub struct CharmPalette {
     pub theme: tui.Theme,
-    pub brand_bg: tui.Color,
-    pub brand_fg: tui.Color,
-    pub pink: tui.Color,
-    pub lavender: tui.Color,
-    pub mint: tui.Color,
-    pub amber: tui.Color,
-    pub coral: tui.Color,
-    pub sky: tui.Color,
-    pub pill_bg: tui.Color,
-    pub pill_active_bg: tui.Color,
-    pub pill_active_fg: tui.Color,
-    pub subtle_bg: tui.Color,
+    pub brand_bg: ui.tokens.PackedColor,
+    pub brand_fg: ui.tokens.PackedColor,
+    pub pink: ui.tokens.PackedColor,
+    pub lavender: ui.tokens.PackedColor,
+    pub mint: ui.tokens.PackedColor,
+    pub amber: ui.tokens.PackedColor,
+    pub coral: ui.tokens.PackedColor,
+    pub sky: ui.tokens.PackedColor,
+    pub pill_bg: ui.tokens.PackedColor,
+    pub pill_active_bg: ui.tokens.PackedColor,
+    pub pill_active_fg: ui.tokens.PackedColor,
+    pub subtle_bg: ui.tokens.PackedColor,
 }
 
 /// Returns the ordered list of 14 built-in community theme families (every family supports Dark + Light).
@@ -224,12 +224,12 @@ pub fn parse_hex_rgb(raw: str) -> Option<u32> {
     .Some(val)
 }
 
-priv fn c_color(depth: terminal.ColorDepth, hex: u32, p256: u8, a16: u8) -> tui.Color {
+priv fn c_color(depth: std.sys.ColorDepth, hex: u32, p256: u8, a16: u8) -> ui.tokens.PackedColor {
     match depth {
-        terminal.ColorDepth.Truecolor => tui.Color.hex(hex),
-        terminal.ColorDepth.C256 => tui.Color.palette(p256),
-        terminal.ColorDepth.C16 => tui.Color.ansi(a16),
-        terminal.ColorDepth.Mono => tui.Color.default(),
+        std.sys.ColorDepth.Truecolor => ui.tokens.PackedColor.hex(hex),
+        std.sys.ColorDepth.C256 => ui.tokens.PackedColor.palette(p256),
+        std.sys.ColorDepth.C16 => ui.tokens.PackedColor.ansi(a16),
+        std.sys.ColorDepth.Mono => ui.tokens.PackedColor.default(),
     }
 }
 
@@ -244,7 +244,7 @@ priv fn override_hex(overrides: Map<str, str>, key: str, fallback: u32) -> u32 {
 
 /// Builds a `CharmPalette` for `(theme_id, light)` adapted to `depth`, applying any hex overrides from `custom_colors`.
 pub fn build_palette(
-    depth: terminal.ColorDepth,
+    depth: std.sys.ColorDepth,
     theme_id: str,
     light: bool,
     custom_colors: Map<str, str>,
