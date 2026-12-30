@@ -1,6 +1,6 @@
 namespace bloody_k8s
 
-pub const APP_VERSION: str = "0.2.1"
+pub const APP_VERSION: str = "0.2.2"
 
 /// Parsed CLI options for `bloody-k8s`.
 @derive(std.Eq, std.Show)

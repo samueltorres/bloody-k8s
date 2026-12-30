@@ -5,6 +5,16 @@ All notable changes to `bloody-k8s` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-30
+
+### Changed
+- **Blood `0.0.28` and `kube-blood` `v0.1.4`**: pinned toolchain `0.0.28` across `package.blood` and CI/Release workflows, updated `package.lock`, removed the unused `http.tls` grant, and migrated `tui.Color`, `terminal.ColorDepth`, and `tui.TextAlign` to `ui.tokens` / `std.sys`.
+- **Simplified `libcurl` wrapper**: removed the legacy `/tmp/bk8s-tls-XXXXXX` temp-file fallback and redundant `bk8s_pool_free`/`read_c_buf_all` helpers, shared header parsing in `c/k8s_curl.c`, honored `req.timeout` in `mtls_client.blood`, and added `free_all_live` cleanup in `bench.blood`.
+- **Blood stdlib replacements**: replaced hand-rolled Base64, ASCII case/repeat, and RFC3339 helpers with `std.enc`, `std.text`, and `std.time.parse_rfc3339`.
+
+### Fixed
+- **In-memory mTLS blob detection (`c/k8s_curl.c`)**: switched `#ifdef CURLOPT_*_BLOB` / `#ifdef CURLOPT_PROTOCOLS_STR` guards (always false for enum constants) to `CURL_AT_LEAST_VERSION(...)`, keeping mTLS credentials strictly in memory and removing the `CURLOPT_PROTOCOLS` deprecation warning.
+
 ## [0.2.1] - 2026-12-24
 
 ### Added
